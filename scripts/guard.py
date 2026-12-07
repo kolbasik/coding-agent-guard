@@ -585,8 +585,11 @@ def read_text(path):
 
 
 def _git_added(repo, *args):
-    r = subprocess.run(["git", "-C", repo, *args, "--no-color", "-U0"], capture_output=True,
-                       encoding="utf-8", errors="replace", timeout=10)
+    try:
+        r = subprocess.run(["git", "-C", repo, *args, "--no-color", "-U0"], capture_output=True,
+                           encoding="utf-8", errors="replace", timeout=10)
+    except subprocess.TimeoutExpired:   # a first push of a long history; the caller warns it was not scanned
+        return None
     if r.returncode != 0:
         return None
     return "\n".join(l[1:] for l in r.stdout.splitlines() if l.startswith("+") and not l.startswith("+++"))
@@ -603,9 +606,10 @@ def git_texts(command, cwd, warnings):
             commit_all = re.search(r"\s(?:-[a-zA-Z]*a[a-zA-Z]*|--all)\b", m.group("rest"))
             diff = _git_added(repo, "diff", "HEAD") if commit_all else _git_added(repo, "diff", "--cached")
         else:
-            diff = _git_added(repo, "diff", "@{u}..HEAD")
-            if diff is None:
-                diff = _git_added(repo, "diff", "origin/HEAD...HEAD")
+            # A push sends the commits no remote-tracking ref holds. A diff against one branch (@{u}, or origin/HEAD
+            # for a branch with no upstream) took in every commit the remote already had on its other branches.
+            # --cc adds what a merge itself wrote, not what it merged in.
+            diff = _git_added(repo, "log", "-p", "--cc", "--format=", "HEAD", "--not", "--remotes")
         if diff is None:
             warnings.append(f"coding-agent-guard: could not diff what this git {m.group('verb')} sends; its content was not scanned.")
         else:

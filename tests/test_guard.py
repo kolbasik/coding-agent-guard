@@ -277,6 +277,31 @@ class CodeModeTests(unittest.TestCase):
         self.assertEqual(replies, [None])
 
 
+PASSWORD_LINE = "pass" + "word=" + "Tr0ub4dor-3xample"
+
+
+def push_repo(tmp, on_remote, unpushed):
+    """A branch with no upstream: one commit the remote's dev branch holds, one only here, and origin/HEAD naming
+    main, which has neither. Returns the unpushed commit."""
+    def git(*args):
+        return subprocess.run(["git", "-C", tmp, "-c", "user.email=t", "-c", "user.name=t", *args],
+                              check=True, capture_output=True, text=True).stdout.strip()
+
+    def commit(name, line):
+        with open(os.path.join(tmp, name), "w") as f:
+            f.write(line + "\n")
+        git("add", name)
+        git("commit", "-q", "-m", name)
+        return git("rev-parse", "HEAD")
+
+    git("init", "-q")
+    git("commit", "-q", "--allow-empty", "-m", "root")
+    git("update-ref", "refs/remotes/origin/main", "HEAD")
+    git("symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main")
+    git("update-ref", "refs/remotes/origin/dev", commit("dev.cfg", on_remote))
+    return commit("template.yml", unpushed)
+
+
 class OnInputTests(unittest.TestCase):
     def test_outbound_command_with_token_is_denied(self):
         # Arrange
@@ -372,6 +397,36 @@ class OnInputTests(unittest.TestCase):
             result = guard.on_input(event, rules())
         # Assert
         self.assertEqual(decision(result), "deny")
+
+    def test_push_skips_commits_already_on_remote(self):
+        # Arrange
+        with tempfile.TemporaryDirectory() as tmp:
+            sha = push_repo(tmp, on_remote=PASSWORD_LINE, unpushed="Resources: {}")
+            event = bash_call(f'git -C "{tmp}" push origin {sha}:refs/heads/feat/example-branch 2>&1; '
+                              "date '+%Y-%m-%d %H:%M:%S %Z'")
+            # Act
+            result = guard.on_input(event, rules())
+        # Assert
+        self.assertIsNone(result)
+
+    def test_password_in_unpushed_commit_blocks_push(self):
+        # Arrange
+        with tempfile.TemporaryDirectory() as tmp:
+            sha = push_repo(tmp, on_remote="Resources: {}", unpushed=PASSWORD_LINE)
+            event = bash_call(f'git -C "{tmp}" push origin {sha}:refs/heads/feat/example-branch')
+            # Act
+            result = guard.on_input(event, rules())
+        # Assert
+        self.assertEqual(decision(result), "deny")
+
+    def test_push_too_long_to_diff_is_warned(self):
+        # Arrange
+        event = bash_call("git -C /repo push origin main")
+        # Act
+        with mock.patch.object(guard.subprocess, "run", side_effect=subprocess.TimeoutExpired("git", 10)):
+            result = guard.on_input(event, rules())
+        # Assert
+        self.assertIn("could not diff what this git push sends", context(result))
 
     def test_warn_rule_warns_without_blocking(self):
         # Arrange
