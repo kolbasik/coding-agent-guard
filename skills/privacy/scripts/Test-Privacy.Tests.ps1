@@ -338,7 +338,7 @@ Describe 'Test-Privacy parsers' {
         ($map.Keys | ForEach-Object { "$_=$($map[$_])" }) -join '|' | Should BeExactly 'A=1|B=x y|C=z'
     }
 
-    It 'RealOptOutsHas22ExportsAndDoNotTrackIsOne' {
+    It 'RealOptOutsHas24ExportsAndDoNotTrackIsOne' {
         # Arrange
         $lines = Get-Content (Join-Path $PSScriptRoot '../opt-outs.zsh')
 
@@ -346,7 +346,7 @@ Describe 'Test-Privacy parsers' {
         $map = Read-Exports $lines
 
         # Assert
-        $map.Count | Should Be 22
+        $map.Count | Should Be 24
         $map['DO_NOT_TRACK'] | Should BeExactly '1'
     }
 
