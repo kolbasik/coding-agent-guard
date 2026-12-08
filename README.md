@@ -24,8 +24,17 @@ It never checks your own prompts.
 
 - **Secret shapes:** AWS, GitHub, GitLab, Atlassian, Slack, Anthropic, Google,
   Stripe, npm and Jenkins tokens, JWTs, private keys, Azure account keys,
-  bearer headers, passwords in URLs, connection strings, YAML and JSON.
+  bearer and basic-auth headers, passwords in URLs, connection strings.
   Placeholders such as `${DB_PASSWORD}` or `<password>` are left alone.
+- **Secret names:** the value of any key whose name holds password, pass, pwd,
+  passphrase, secret, token, api key, access key, private key, credential or
+  connection string anywhere in it (`DB_PASSWORD`, `clientSecret`,
+  `X-Amz-Security-Token`): `NAME=value`, `name: value`, JSON, a quoted value
+  with spaces, a `NAME  VALUE` table row as PowerShell prints
+  `Get-ChildItem env:`, an XML `key`/`name` and `value` pair or element, and a
+  `--password value` flag. A name that only refers to a secret (`SECRET_ID`,
+  `TOKEN_FILE`, `NextToken`, `input_tokens`, `PublicKeyToken`), and a path, a
+  plain URL or a code expression under a secret's name, are left alone.
 - **Known values:** any environment variable whose name contains token, secret,
   password, api key, private key or credential, plus Windows Credential Manager
   entries or macOS keychain generic passwords you list. These match exactly, whatever their shape.

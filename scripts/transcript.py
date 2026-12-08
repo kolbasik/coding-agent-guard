@@ -70,7 +70,7 @@ def secrets(text, known, patterns):
         for m in rx.finditer(text):
             if "v" not in rx.groupindex:
                 found.append((kind, m.group(0)))
-            elif not (kind in leaks.GENERIC and leaks.PLACEHOLDER.search(m.group("v"))):
+            elif not leaks.kept(m, kind):
                 found.append((kind, m.group("v")))
     found += [("fi-personal-id", m.group(0)) for m in leaks.HETU.finditer(text) if leaks._hetu_valid(m)]
     return found

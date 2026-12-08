@@ -5,6 +5,7 @@ import unittest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "scripts"))
 import leaks  # noqa: E402
+import transcript  # noqa: E402
 
 AWS = "AK" + "IA" + "ABCDEFGH23456789"
 KNOWN = "s3cret-Known-Value"
@@ -159,6 +160,137 @@ class AnonymizeTests(unittest.TestCase):
         result = leaks.anonymize(text)
         # Assert
         self.assertEqual(result, text)
+
+
+PW = "Dum" + "my-Pw-" + "4821"
+TWO = "correct " + "horse 42 battery"
+
+
+class SecretNameTests(unittest.TestCase):
+    """A key whose name holds a secret word is redacted whatever stands around the word."""
+
+    def test_prefixed_password_name_in_env_listing_is_redacted(self):
+        # Arrange
+        text = f"Machine APP_REPORTSERVER_PASSWORD={PW}"
+        # Act
+        cleaned, _ = leaks.redact(text, [])
+        # Assert
+        self.assertEqual(cleaned, "Machine APP_REPORTSERVER_PASSWORD=[REDACTED:password]")
+
+    def test_short_pass_name_is_redacted(self):
+        # Arrange
+        text = f"SMTP_PASS={PW}"
+        # Act
+        cleaned, _ = leaks.redact(text, [])
+        # Assert
+        self.assertEqual(cleaned, "SMTP_PASS=[REDACTED:password]")
+
+    def test_quoted_value_with_spaces_is_redacted_whole(self):
+        # Arrange
+        text = f'export DB_PASSWORD="{TWO}"'
+        # Act
+        cleaned, _ = leaks.redact(text, [])
+        # Assert
+        self.assertEqual(cleaned, 'export DB_PASSWORD="[REDACTED:password]"')
+
+    def test_powershell_env_assignment_is_redacted(self):
+        # Arrange
+        text = f"$env:API_TOKEN = '{PW}'"
+        # Act
+        cleaned, _ = leaks.redact(text, [])
+        # Assert
+        self.assertEqual(cleaned, "$env:API_TOKEN = '[REDACTED:password]'")
+
+    def test_camel_case_json_secret_is_redacted(self):
+        # Arrange
+        text = '{"clientSecret": "' + TWO + '"}'
+        # Act
+        cleaned, _ = leaks.redact(text, [])
+        # Assert
+        self.assertEqual(cleaned, '{"clientSecret": "[REDACTED:password]"}')
+
+    def test_env_table_row_is_redacted(self):
+        # Arrange
+        text = f"Name                 Value\n----                 -----\nAPP_DB_PASSWORD      {PW}\nAPP_DB_SERVER        db1.example.com"
+        # Act
+        cleaned, _ = leaks.redact(text, [])
+        # Assert
+        self.assertEqual(cleaned.splitlines()[2], "APP_DB_PASSWORD      [REDACTED:password]")
+
+    def test_config_key_value_pairs_are_redacted(self):
+        # Arrange
+        text = f'<add key="DbPassword" value="{PW}" />\n<add name="APP_SMTP_SECRET" value="{PW}" />'
+        # Act
+        cleaned, _ = leaks.redact(text, [])
+        # Assert
+        self.assertNotIn(PW, cleaned)
+
+    def test_xml_element_is_redacted(self):
+        # Arrange
+        text = f"<SmtpPassword>{PW}</SmtpPassword>"
+        # Act
+        cleaned, _ = leaks.redact(text, [])
+        # Assert
+        self.assertEqual(cleaned, "<SmtpPassword>[REDACTED:password]</SmtpPassword>")
+
+    def test_cli_flag_value_is_redacted(self):
+        # Arrange
+        text = f"tool login --password {PW} --user x"
+        # Act
+        cleaned, _ = leaks.redact(text, [])
+        # Assert
+        self.assertEqual(cleaned, "tool login --password [REDACTED:password] --user x")
+
+    def test_basic_auth_header_is_redacted(self):
+        # Arrange
+        text = "Authorization: Basic " + "dXNlcjpw" + "YXNzMTIz"
+        # Act
+        cleaned, _ = leaks.redact(text, [])
+        # Assert
+        self.assertEqual(cleaned, "Authorization: Basic [REDACTED:basic-auth]")
+
+    def test_presigned_url_token_is_redacted_up_to_next_parameter(self):
+        # Arrange
+        text = "https://b.example.com/f?X-Amz-Security-Token=" + "IQoJb3Jp" + "Z2luX2VjE123" + "&X-Amz-Date=20261208"
+        # Act
+        cleaned, _ = leaks.redact(text, [])
+        # Assert
+        self.assertEqual(cleaned, "https://b.example.com/f?X-Amz-Security-Token=[REDACTED:password]&X-Amz-Date=20261208")
+
+    def test_names_that_only_refer_to_secrets_are_kept(self):
+        # Arrange
+        text = "\n".join([
+            "NextToken: AQICAHg42xyz",
+            "TOKEN_FILE=/run/secrets/app1",
+            "SECRET_ID=prod/db-1",
+            '"input_tokens": 123456',
+            "ACCESS_KEY_ID=EXAMPLE12345",
+            "PWD=/Users/someone/work1",
+            "OLDPWD=/tmp/work2",
+            "token_url=https://auth.example.com/t1",
+            "var tokenSource = cancellationToken1;",
+            "Version=4.0.0.0, Culture=neutral, PublicKeyToken=31bf3856ad364e35",
+            "apiKeyOrgId: 4711-0001",
+            "s_tokenLifetime = 3600000",
+            "obj.TradeSecret = row[12];",
+            "formsSecretKey: Settings.Get(\"Forms:Key1\")",
+            "token: CancellationToken<Job2>.None",
+            "bypass_cache=enabled1",
+            "tests_passed=123456",
+            "references/review-pass.md: step 4",
+        ])
+        # Act
+        _, kinds = leaks.redact(text, [])
+        # Assert
+        self.assertEqual(kinds, [])
+
+    def test_transcript_scrub_finds_what_redact_finds(self):
+        # Arrange
+        text = f"SECRET_ID=prod/db-1 APP_REPORTSERVER_PASSWORD={PW}"
+        # Act
+        found = transcript.secrets(text, [], leaks.DEFAULT)
+        # Assert
+        self.assertEqual(found, [("password", PW)])
 
 
 if __name__ == "__main__":

@@ -5,7 +5,13 @@ without repeating the leak.
 """
 import re
 
+# Words that mark a key as holding a secret wherever they sit in its name: DB_PASSWORD, clientSecret, X-Api-Key.
+SECRET_WORDS = (r"passw(?:or)?d|pwd|passphrase|(?<![a-z])pass(?![a-z])|secret|token|api[_-]?key|access[_-]?key|private[_-]?key"
+                r"|credentials?|conn(?:ection)?[_-]?str(?:ing)?")
+_NAME = rf"[\w.-]*?(?:{SECRET_WORDS})[\w.-]*"
+
 # A group named v marks the secret part of a match; without one the whole match is the secret.
+# A group named n holds the key's name, so a name that only refers to a secret (an id, a path, a count) is let through.
 SECRET_PATTERNS = [
     ("aws-key-id", r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"),
     ("aws-secret", r"(?i)aws_secret_access_key\s*[=:]\s*(?P<v>[A-Za-z0-9/+=]{40})"),
@@ -22,14 +28,50 @@ SECRET_PATTERNS = [
     ("private-key", r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|\Z)"),
     ("azure-account-key", r"AccountKey=(?P<v>[A-Za-z0-9+/=]{40,})"),
     ("bearer-token", r"(?i)\bauthorization:\s*bearer\s+(?P<v>[A-Za-z0-9._~+/-]{20,}=*)"),
+    ("basic-auth", r"(?i)\bauthorization:\s*basic\s+(?P<v>[A-Za-z0-9+/]{8,}=*)"),
     ("url-password", r"\b[a-z][a-z0-9+.-]*://[^/\s:@'\"]+:(?P<v>[^/\s@'\"]{3,})@"),
-    ("password", r"(?i)\b(?:password|passwd|pwd|client_secret|api_?key|secret_?key)\b\s*[=:]\s*(?P<v>[^\s;'\",}]{6,})"),
-    ("password", r"(?i)\"(?:password|passwd|client_secret|api_?key|secret|token|access_token|refresh_token)\"\s*:\s*\"(?P<v>[^\"]{6,})\""),
+    # <add key="DbPassword" value="…"/> in web.config, <add name="APP_PASSWORD" value="…"/> in applicationHost.config
+    ("password", rf"(?i)\b(?:key|name)\s*=\s*\"(?P<n>[^\"]*?(?:{SECRET_WORDS})[^\"]*)\"\s+value\s*=\s*\"(?P<v>[^\"]{{6,}})\""),
+    # <DbPassword>…</DbPassword>
+    ("password", rf"(?i)<(?P<n>[\w:.-]*?(?:{SECRET_WORDS})[\w:.-]*)>(?P<v>[^<\s]{{6,}})</(?P=n)>"),
+    # quoted, spaces allowed: DB_PASSWORD="…", "clientSecret": "…", $env:API_TOKEN = '…'
+    ("password", rf"(?i)(?<![\w.-])(?P<n>{_NAME})[\"']?\s*[=:]\s*(?P<q>[\"'])(?P<v>[^\"'\r\n]{{6,}})(?P=q)"),
+    # unquoted: DB_PASSWORD=…, Password=…; in a connection string, api_key: …, ?X-Amz-Security-Token=…&
+    ("password", rf"(?i)(?<![\w.-])(?P<n>{_NAME})[\"']?\s*[=:]\s*(?P<v>[^\s;'\",}}&]{{6,}})"),
+    # a NAME  VALUE table row, as PowerShell prints Get-ChildItem env: or a hashtable
+    ("password", rf"(?im)^[ \t]*(?P<n>{_NAME})[ \t]{{2,}}(?P<v>\S{{6,}})[ \t]*$"),
+    # --password …, --token '…'
+    ("password", r"(?i)(?<![\w-])--?(?P<n>password|passwd|pwd|pass|token|secret|api-?key|client-secret|access-key"
+                 r"|secret-key)[ \t]+(?P<q>[\"']?)(?P<v>[^\s'\"]{6,})(?P=q)"),
 ]
 GENERIC = ("password", "url-password")
 # ${VAR}, $VAR, %VAR%, <placeholder>, *** masks, a bare identifier/call with no digit in it,
 # or a JS template literal built at run time (`...${expr}...`).
 PLACEHOLDER = re.compile(r"^(?:[$%<*{]|\[REDACTED)|^[A-Za-z_.-]+(?:\(\))?$|^`[^`]*\$\{")
+# Names that refer to a secret without holding it: an id, a path, a count, a page marker, a policy, token usage;
+# and the shell's working-directory variables.
+_REFERENCE = (r"ids?|names?|arn|refs?|path|file|dir|type|url|uri|endpoint|count|length|limit|size|expir\w*|ttl|age"
+              r"|lifetime|policy|hint|label|required|version|provider|source|usage")
+NOT_SECRET_NAME = re.compile(
+    r"(?i:tokens|secrets|(?:next|page|continuation|sync|cancellation|csrf|publickey)[_-]?token|trade[_-]?secret"
+    r"|secretsmanager|keyvault|^(?:old)?pwd$"
+    r"|\.(?:md|txt|json|ya?ml|xml|config|cs|py|ts|js|ps1|sh|env\.example)$)"   # a file name, not a key
+    # the last word of the name, after a separator or a camelCase hump: SECRET_ID, apiKeyOrgId, tokenLifetime
+    rf"|(?:[_.-]|(?<=[a-z0-9])(?=[A-Z]))(?i:{_REFERENCE})$")
+# Under a secret's name, a file path or a plain URL is where the secret is, not the secret; and a code expression
+# (a call, a generic type, an indexer: Settings.Get(...), CancellationToken<T>, config[...]) is not a value.
+NOT_SECRET_VALUE = re.compile(r"^(?:/|~/|\.{1,2}/|[A-Za-z]:\\|https?://[^@\s]*$|[A-Za-z_][A-Za-z_.]*[(<\[])")
+
+
+def kept(m, kind):
+    """True when a match is not a secret after all: a placeholder, or a secret-named key holding a reference."""
+    if kind not in GENERIC:
+        return False
+    value = m.group("v")
+    if PLACEHOLDER.search(value):
+        return True
+    name = m.groupdict().get("n")
+    return bool(name) and bool(NOT_SECRET_NAME.search(name) or NOT_SECRET_VALUE.search(value))
 
 HETU = re.compile(r"\b(\d{2})(\d{2})(\d{2})[-+A-FU-Y](\d{3})([0-9A-FHJ-NPR-Y])\b")
 HETU_CHECK = "0123456789ABCDEFHJKLMNPRSTUVWXY"
@@ -60,7 +102,7 @@ def redact(text, known, patterns=DEFAULT):
         if "v" not in m.re.groupindex:
             kinds.append(kind)
             return f"[REDACTED:{kind}]"
-        if kind in GENERIC and PLACEHOLDER.search(m.group("v")):
+        if kept(m, kind):
             return m.group(0)
         kinds.append(kind)
         start, end = m.start("v") - m.start(), m.end("v") - m.start()
