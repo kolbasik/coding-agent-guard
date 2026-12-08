@@ -317,6 +317,12 @@ the rule's message. None ship by default; some to start from:
   rules above name the subcommand right after `git`.
 - It sees only the command line: `git push -f` with no branch named, or a
   profile set by an earlier `export`, is not matched.
+- A variable the line sets to a literal value in its opening assignments is
+  read as that value, so `W=/repo; rm -rf $W/bin` is matched as
+  `rm -rf /repo/bin` and `P=prod; aws ... --profile $P` as `--profile prod`.
+  A variable set after another command, under a condition or in a loop, set
+  again later in the line, empty, or computed (`$( )`, `${W%/*}`) stays as
+  written, because its value at that point is not known.
 - `"block": true` denies the command instead of asking, on every host, and the
   agent gets `coding-agent-guard: blocked, this command <message>.` as the
   reason. Word the message as what the command does and what to run instead.

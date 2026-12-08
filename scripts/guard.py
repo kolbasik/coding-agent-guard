@@ -291,16 +291,47 @@ def _commands(names):
     return _Invocations(names) if names else NEVER
 
 
+_OPENING_ASSIGNMENT = re.compile(r"\s*(?:export\s+)?([A-Za-z_]\w*)=(\S*?)\s*(?:;|&&|\n|$)")
+_LITERAL_VALUE = re.compile(r"[^\s'\"$`*?\[\]{}\\;&|<>()]+")
+
+
+def _with_opening_values(command):
+    """The line with each $NAME or ${NAME} of a variable it sets to a literal value in its opening assignments
+    replaced by that value, so `W=/repo; rm -rf $W/bin` reads as `rm -rf /repo/bin`. Only the assignments that open
+    the line count: one after another command, under a condition or in a loop may not run, and an empty or computed
+    value is not known, so those uses stay as written, as does a variable the rest of the line sets again."""
+    values, pos = {}, 0
+    while (m := _OPENING_ASSIGNMENT.match(command, pos)) and m.end() > pos:
+        value = m.group(2)
+        if len(value) > 1 and value[0] == value[-1] and value[0] in "'\"":
+            value = value[1:-1]
+        for name, known in values.items():
+            value = re.sub(r"\$(?:\{" + name + r"\}|" + name + r"(?!\w))", lambda _, v=known: v, value)
+        if not _LITERAL_VALUE.fullmatch(value):
+            break
+        values[m.group(1)] = value
+        pos = m.end()
+    rest = command[pos:]
+    for name, value in values.items():
+        if re.search(r"(?<![\w$])" + name + r"\+?=|\b(?:for|read|unset|local|typeset|declare)\b[^;&|\n]*\b" + name
+                     + r"\b", rest):
+            continue
+        rest = re.sub(r"\$(?:\{" + name + r"\}|" + name + r"(?!\w))", lambda _, v=value: v, rest)
+    return command[:pos] + rest
+
+
 class _CommandLine:
     """Matches a pattern from the start of each command a command line runs, as written and without its wrappers,
     so `rtk git push -f`, `bash -c 'git push -f'` and `AWS_PROFILE=prod aws ...` are all seen. With whole_line, the
-    pattern is searched in the whole line instead, heredoc bodies left out, so `cd x && y` and `$( )` stay in view."""
+    pattern is searched in the whole line instead, heredoc bodies left out, so `cd x && y` and `$( )` stay in view.
+    Either way, a variable the line sets to a literal value in its opening assignments is read as that value."""
 
     def __init__(self, pattern, whole_line=False):
         self.rx = re.compile(pattern)
         self.whole_line = whole_line
 
     def search(self, command):
+        command = _with_opening_values(command)
         if self.whole_line:
             return bool(command.strip()) and bool(self.rx.search(_strip_heredocs(command)))
         return any(self.rx.match(s) for s in (*_split(_strip_heredocs(command)), *command_segments(command)))

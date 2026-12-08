@@ -875,6 +875,8 @@ class OutsideFileTests(unittest.TestCase):
 GIT_RESET = {"name": "reset-hard", "pattern": r"git\s+(?:-C\s+\S+\s+)?reset\b.*\s--hard\b", "message": "discards uncommitted changes"}
 AWS_PROD = {"name": "aws-prod", "pattern": r"AWS_PROFILE=\S*prod|aws\b.*--profile[\s=]+\S*prod"}
 CD_COMPOUND = {"name": "cd-compound", "pattern": r"cd\s+\S+\s*(?:&&|;)", "message": "chains cd with a command"}
+DYNAMIC_PATH = {"name": "dynamic-path", "whole_line": True, "block": True,
+                "pattern": r"(?:^|[;&|({\n]\s*)(?:(?:sudo|rtk|command|do|then|else)\s+)*(?:rm|mv|cp)\s[^;&|\n]*[$`]"}
 
 
 class AskTests(unittest.TestCase):
@@ -988,6 +990,34 @@ class AskTests(unittest.TestCase):
         result = guard.on_input(event, rules(ask_commands=[{**CD_COMPOUND, "whole_line": True}]))
         # Assert
         self.assertIsNone(result)
+
+    def test_variable_the_line_opens_with_reads_as_its_value(self):
+        # Arrange
+        commands = ["W=/repo/x; rm -rf $W/bin", "S=/tmp/s; D=$S/out; rm -r ${D}", "export W=/repo; cp $W/a $W/b",
+                    "W='/repo'\nrm -f $W/x", "W=/repo && mv $W/a $W/b"]
+        # Act
+        blocked = [c for c in commands if guard.on_input(bash_call(c), rules(ask_commands=[DYNAMIC_PATH]))]
+        # Assert
+        self.assertEqual(blocked, [])
+
+    def test_variable_whose_value_is_not_known_still_matches(self):
+        # Arrange
+        commands = ["rm -rf $W/bin", "S=; rm -rf $S/", "[ -d /x ] && W=/x; rm -rf $W", "cd /repo; W=/x; rm $W",
+                    "W=/x; W=$(pwd); rm -rf $W", "W=$(pwd); rm -rf $W/bin", "for f in a b; do rm $f; done",
+                    "W=/x; rm -rf ${W%/*}", "W=/x; for W in a; do rm $W; done"]
+        # Act
+        missed = [c for c in commands
+                  if decision(guard.on_input(bash_call(c), rules(ask_commands=[DYNAMIC_PATH]))) != "deny"]
+        # Assert
+        self.assertEqual(missed, [])
+
+    def test_rule_sees_the_value_of_a_variable_the_line_opens_with(self):
+        # Arrange
+        event = bash_call("P=prod; aws s3 ls --profile $P")
+        # Act
+        result = guard.on_input(event, rules(ask_commands=[AWS_PROD]))
+        # Assert
+        self.assertEqual(decision(result), "ask")
 
     def test_whole_line_rule_ignores_calls_without_a_command(self):
         # Arrange
