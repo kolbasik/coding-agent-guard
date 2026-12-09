@@ -235,7 +235,7 @@ are read in that order, and every list extends the built-in one.
 | `secret_env` | Extra environment variable names whose values are secrets |
 | `credential_manager_filters` | Name filters whose values are secrets, e.g. `"myapp/*"`: Windows Credential Manager target names, or on macOS keychain generic-password service names, read through `/usr/bin/security` (so only items that trust it, such as ones it wrote, are read without a prompt; an ssh session cannot read them) |
 | `warn` | `{"name", "pattern", "message"?, "commands"?, "block"?}` rules for outgoing text; `commands` limits a rule to matching commands, `"block": true` denies the call instead of adding a note |
-| `ask_commands` | `{"name", "pattern", "message"?, "block"?, "whole_line"?}` rules for shell commands the user must approve first; `"block": true` denies the command instead, `"whole_line": true` searches the whole command line rather than each command in it; see [Ask before a command](#ask-before-a-command) |
+| `ask_commands` | `{"name", "pattern", "message"?, "block"?, "whole_line"?, "allow_local_rm"?}` rules for shell commands the user must approve first; `"block": true` denies the command instead, `"whole_line": true` searches the whole command line rather than each command in it, `"allow_local_rm": true` lets an `rm` inside the session's folders or a git work tree run; see [Ask before a command](#ask-before-a-command) |
 | `credential_files` | Extra `{"name", "pattern"}` credential files that Read and Grep refuse; the regex is searched, ignoring case, in the file's absolute path with `/` separators, e.g. `"/\\.vault-token$"` |
 | `allowed_credential_files` | Regexes, matched the same way, for paths to read even though they look like a credential file, such as a test fixture: `"/tests/fixtures/[^/]+\\.pem$"` |
 | `external_files` | Regexes, matched the same way, for files whose text came from outside, so a Read, Grep or shell read (`cat`, `head`, `grep` ...) of one is checked for instruction-like text like web output, added to your Downloads folder, `/tmp`, `/var/tmp` and the macOS and Windows temp folders (where Claude Code keeps its scratchpad), Apple Mail's folders, and `.eml`, `.emlx`, `.msg` and `.mbox` files anywhere. A file an outside command saved earlier in the same session counts too, wherever it is: a redirection (`gh pr diff 7 > pr.diff`), `tee`, `Out-File`, or curl's, wget's and `Invoke-WebRequest`'s `-o`, `-O`, `--output` and `-OutFile`; the session's list is kept in `~/.claude/coding-agent-guard/outside-writes/`. Read output is checked, never changed. Add a folder you save tickets, diffs or attachments to: `"^/srv/inbox/"` |
@@ -300,7 +300,7 @@ the rule's message. None ship by default; some to start from:
     { "name": "force-push", "pattern": "git\\s+(?:-C\\s+\\S+\\s+)?push\\b(?=.*\\s(?:-f|--force\\S*|\\+\\S+)(?:\\s|$))(?=.*[\\s:+](?:main|master)(?:\\s|$))", "message": "force-pushes to main or master" },
     { "name": "reset-hard", "pattern": "git\\s+(?:-C\\s+\\S+\\s+)?reset\\b.*\\s--hard\\b", "message": "discards uncommitted changes" },
     { "name": "clean", "pattern": "git\\s+(?:-C\\s+\\S+\\s+)?clean\\b.*\\s(?:-[a-zA-Z]*f|--force)", "message": "deletes untracked files" },
-    { "name": "rm-rf", "pattern": "rm\\s+-(?=[a-zA-Z]*[rR])(?=[a-zA-Z]*f)[a-zA-Z]+\\s+(?!(?:/tmp/|/private/tmp/|\"?\\$\\{?TMPDIR\\b))", "message": "deletes a folder outside a temp folder" },
+    { "name": "rm-rf", "pattern": "rm\\s+-(?=[a-zA-Z]*[rR])(?=[a-zA-Z]*f)[a-zA-Z]+\\s+(?!(?:/tmp/|/private/tmp/|\"?\\$\\{?TMPDIR\\b))", "message": "deletes a folder outside a temp folder", "allow_local_rm": true },
     { "name": "terraform-apply", "pattern": "(?:terraform|tofu)\\b.*\\s(?:apply|destroy)\\b", "message": "changes infrastructure" },
     { "name": "read-secret", "pattern": "aws\\b.*\\bsecretsmanager\\s+get-secret-value\\b", "message": "reads a secret value" },
     { "name": "aws-prod", "pattern": "AWS_PROFILE=\\S*prod|aws\\b.*--profile[\\s=]+\\S*prod", "message": "uses a production AWS profile" }
@@ -334,6 +334,17 @@ the rule's message. None ship by default; some to start from:
   start yourself, as `(?:^|[;&|\n]\s*)` does, and expect a quoted string that
   holds a `;` or `&&` (`echo "a; cd x && y"`) to match. Wrappers (`sudo`,
   `rtk`) are not dropped either; name the ones you need in the pattern.
+- `"allow_local_rm": true` lets a plain `rm` the rule matches run without
+  asking when every path it deletes, `..` and symlinks resolved, sits inside
+  the session's folders (Claude Code's working directory, its project and its
+  scratchpad, as the hook gets them) or inside a git work tree. It still asks
+  when a path is such a folder or a work tree's top, a folder above one, a
+  folder holding a repo one or two levels down, or a `.git` folder or a file in
+  one, and for any line with a `$`, a backtick, braces, a `<( )`, a `cd`, a
+  glob, a quote or redirection inside a path, or an `rm` run through `xargs`,
+  `sudo` or `bash -c`. Claude Code's other added working directories are not in
+  the hook's input, so they do not count. A per-command rule only: it has no
+  effect with `"whole_line": true`.
 - A secret or a `"block": true` rule on outgoing text denies the call before any ask.
 - Claude Code (tried with 2.1.318 on 2026-11-06, a hook answering "ask" for
   `echo`): an interactive session in `auto` mode still showed the permission

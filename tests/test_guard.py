@@ -1028,6 +1028,76 @@ class AskTests(unittest.TestCase):
         self.assertIsNone(result)
 
 
+RM_R = {"name": "rm-r", "pattern": r"rm\s+-[a-zA-Z]*[rR]", "message": "deletes a folder", "allow_local_rm": True}
+
+
+class LocalRmTests(unittest.TestCase):
+    """The session works in proj/wt inside the project proj, with its scratchpad beside them; repo is a git work
+    tree outside all three, and outside is neither."""
+
+    def setUp(self):
+        root = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, root)
+        path = lambda *parts: os.path.join(os.path.realpath(root), *parts).replace("\\", "/")
+        self.proj, self.wt, self.scratch, self.repo, self.outside = (
+            path("proj"), path("proj", "wt"), path("scratch"), path("repo"), path("outside"))
+        for folder in (self.wt, self.scratch, self.outside, path("proj", "clones", "r", ".git")):
+            os.makedirs(folder)
+        for repo in (self.repo, path("proj", "inner")):
+            subprocess.run(["git", "init", "-q", repo], check=True)
+        os.symlink(self.outside, path("proj", "link"))
+        env = mock.patch.dict(os.environ, {"CLAUDE_PROJECT_DIR": self.proj})
+        env.start()
+        self.addCleanup(env.stop)
+
+    def asked(self, commands, rule=RM_R):
+        return [c for c in commands if decision(guard.on_input(
+            {**bash_call(c, self.wt), "scratchpad_dir": self.scratch}, rules(ask_commands=[rule]))) == "ask"]
+
+    def test_local_rm_runs_inside_session_folders_and_git_work_trees(self):
+        # Arrange
+        p, wt, s, r = self.proj, self.wt, self.scratch, self.repo
+        commands = [f"rm -rf {p}/build", f"rm -rf {wt}/dist", "rm -r dist", f"rm -rf {s}/.playwright-cli",
+                    f"rm -rf {r}/bin {r}/obj/x", f"rm -rf {p}/inner/node_modules", f"rm -rf -- {wt}/-x",
+                    f"rm -fr '{p}/a b'", f"kill 1 2>&1; sleep 1; rm -f {wt}/a.pem; rm -rf {s}/x {wt}/y; "
+                                         f"ls {wt} | head -2; date '+%H:%M:%S'"]
+        # Act
+        asked = self.asked(commands)
+        # Assert
+        self.assertEqual(asked, [])
+
+    def test_local_rm_still_asks_when_the_line_can_change_its_targets(self):
+        # Arrange
+        p, o = self.proj, self.outside
+        commands = [f"rm -rf {p}/$W", f"W={p}/b; rm -rf $W", f"rm -rf {p}/a $(cat list)", f"rm -rf {p}/a `cat list`",
+                    f"rm -rf {p}/*.log", f"rm -rf {p}/{{a,b}}", "rm -rf ~/x", f"cd {o} && rm -rf x", f"cd {o}; rm -rf x",
+                    f"ls | xargs rm -rf {p}/a", f"sudo rm -rf {p}/a", f"bash -c 'rm -rf {p}/a'", "rm -rf",
+                    f"rm -rf {o}/x", f"rm -rf {p}/a {o}/b", f"rm -rf {p}/a; rm -rf {o}/b"]
+        # Act
+        asked = self.asked(commands)
+        # Assert
+        self.assertEqual(asked, commands)
+
+    def test_local_rm_still_asks_for_roots_git_folders_and_links_out(self):
+        # Arrange
+        p, r = self.proj, self.repo
+        commands = [f"rm -rf {p}", f"rm -rf {self.wt}", f"rm -rf {self.scratch}", f"rm -rf {r}", f"rm -rf {p}/inner",
+                    f"rm -rf {p}/inner/.git", f"rm -rf {r}/.git/hooks", "rm -rf /", f"rm -rf {self.wt}/../..",
+                    "rm -rf .", "rm -rf ..", f"rm -rf {p}/clones", f"rm -rf {p}/link", f"rm -rf {p}/link/x"]
+        # Act
+        asked = self.asked(commands)
+        # Assert
+        self.assertEqual(asked, commands)
+
+    def test_rm_inside_session_folders_asks_without_local_rm(self):
+        # Arrange
+        command = f"rm -rf {self.wt}/dist"
+        # Act
+        asked = self.asked([command], {**RM_R, "allow_local_rm": False})
+        # Assert
+        self.assertEqual(asked, [command])
+
+
 class CommandMatchingTests(unittest.TestCase):
     RUN = guard._commands(["ssh", "curl", "gh", r"\$TWG", r"Invoke-\w*(?:Sql|Query)\w*"])
 
