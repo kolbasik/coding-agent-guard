@@ -1098,6 +1098,38 @@ class LocalRmTests(unittest.TestCase):
         self.assertEqual(asked, [command])
 
 
+def readme_ask_rule(name):
+    """A starter rule as the README's "Ask before a command" section gives it."""
+    with open(os.path.join(REPO, "README.md"), encoding="utf-8") as f:
+        block = re.search(r"## Ask before a command.*?```json\n(.*?)\n```", f.read(), re.S).group(1)
+    return next(rule for rule in json.loads(block)["ask_commands"] if rule["name"] == name)
+
+
+class StarterRmRuleTests(unittest.TestCase):
+    def asked(self, commands):
+        with tempfile.TemporaryDirectory() as cwd, mock.patch.dict(os.environ, {"CLAUDE_PROJECT_DIR": cwd}):
+            return [c for c in commands if decision(guard.on_input(
+                bash_call(c, cwd), rules(ask_commands=[readme_ask_rule("rm-rf")]))) == "ask"]
+
+    def test_rm_rf_rule_asks_when_any_target_is_outside_temp_folders(self):
+        # Arrange
+        commands = ["rm -rf /tmp/x /etc", "rm -rf /private/tmp/a /tmp/b /usr/local", 'rm -rf "$TMPDIR/a" /etc',
+                    "rm -rf /etc /tmp/x", "rm -rf /tmp/x 2>/dev/null /etc"]
+        # Act
+        asked = self.asked(commands)
+        # Assert
+        self.assertEqual(asked, commands)
+
+    def test_rm_rf_rule_lets_temp_targets_and_redirections_run(self):
+        # Arrange
+        commands = ["rm -rf /tmp/x /private/tmp/y", 'rm -rf "$TMPDIR/a" /tmp/b', "rm -rf /tmp/x 2>/dev/null",
+                    "rm -rf /tmp/x &>/dev/null"]
+        # Act
+        asked = self.asked(commands)
+        # Assert
+        self.assertEqual(asked, [])
+
+
 class CommandMatchingTests(unittest.TestCase):
     RUN = guard._commands(["ssh", "curl", "gh", r"\$TWG", r"Invoke-\w*(?:Sql|Query)\w*"])
 

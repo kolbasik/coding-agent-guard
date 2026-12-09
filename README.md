@@ -300,7 +300,7 @@ the rule's message. None ship by default; some to start from:
     { "name": "force-push", "pattern": "git\\s+(?:-C\\s+\\S+\\s+)?push\\b(?=.*\\s(?:-f|--force\\S*|\\+\\S+)(?:\\s|$))(?=.*[\\s:+](?:main|master)(?:\\s|$))", "message": "force-pushes to main or master" },
     { "name": "reset-hard", "pattern": "git\\s+(?:-C\\s+\\S+\\s+)?reset\\b.*\\s--hard\\b", "message": "discards uncommitted changes" },
     { "name": "clean", "pattern": "git\\s+(?:-C\\s+\\S+\\s+)?clean\\b.*\\s(?:-[a-zA-Z]*f|--force)", "message": "deletes untracked files" },
-    { "name": "rm-rf", "pattern": "rm\\s+-(?=[a-zA-Z]*[rR])(?=[a-zA-Z]*f)[a-zA-Z]+\\s+(?!(?:/tmp/|/private/tmp/|\"?\\$\\{?TMPDIR\\b))", "message": "deletes a folder outside a temp folder", "allow_local_rm": true },
+    { "name": "rm-rf", "pattern": "rm\\s+-(?=[a-zA-Z]*[rR])(?=[a-zA-Z]*f)[a-zA-Z]+(?:\\s+\\S+)*?\\s+(?!(?:/tmp/|/private/tmp/|\"?\\$\\{?TMPDIR\\b|\\d*>|&>))\\S", "message": "deletes a folder outside a temp folder", "allow_local_rm": true },
     { "name": "terraform-apply", "pattern": "(?:terraform|tofu)\\b.*\\s(?:apply|destroy)\\b", "message": "changes infrastructure" },
     { "name": "read-secret", "pattern": "aws\\b.*\\bsecretsmanager\\s+get-secret-value\\b", "message": "reads a secret value" },
     { "name": "aws-prod", "pattern": "AWS_PROFILE=\\S*prod|aws\\b.*--profile[\\s=]+\\S*prod", "message": "uses a production AWS profile" }
@@ -345,6 +345,8 @@ the rule's message. None ship by default; some to start from:
   `sudo` or `bash -c`. Claude Code's other added working directories are not in
   the hook's input, so they do not count. A per-command rule only: it has no
   effect with `"whole_line": true`.
+- The `rm-rf` rule above asks unless every word after its flags is a temp
+  folder path or a redirection (`2>/dev/null`), so `rm -rf /tmp/x /etc` asks.
 - A secret or a `"block": true` rule on outgoing text denies the call before any ask.
 - Claude Code (tried with 2.1.318 on 2026-11-06, a hook answering "ask" for
   `echo`): an interactive session in `auto` mode still showed the permission
