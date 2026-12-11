@@ -12,7 +12,7 @@ redacting it (see [Antigravity](#antigravity)).
 | | Invisible Unicode (zero-width, bidi, tag characters) | Removed |
 | | Instruction-like text in output from outside | A note tells Claude it is data |
 | After a Read, Grep or shell read of a file from outside: Downloads, temp folders, mail (see `external_files`) | Instruction-like text | A note tells Claude it is data; what Read showed is left as it was |
-| Before a call that leaves the machine | Secrets and personal IDs in the call, the files it uploads, the staged diff of a commit, the commits of a push | Blocked, with the kind named and the value never repeated |
+| Before a call that leaves the machine | Secrets and personal IDs in the call, the files it uploads, what a git commit takes in, the commits of a push (see [Git commits and pushes](#git-commits-and-pushes)) | Blocked, with the kind named and the value never repeated |
 | | Instruction-like text and your warn rules in text a person will read | A note, or a block for a rule with `"block": true` |
 | | Your ask rules on a shell command line | The user is asked before it runs, or for a rule with `"block": true` the call is denied with the rule's message |
 | Before Read, Grep or a shell command such as `cat` opens a file | Credential files: `.env`, cloud and CLI logins, private keys | Refused, with the kind of file named |
@@ -764,11 +764,48 @@ check the masked transcripts, then delete it. A dry run over 1,424 transcripts
   costs what any outside output does, including the judge's seconds when a model finds it
   suspect.
 - **Commands count where they run, not where they are mentioned**: after `;`,
-  `&&`, `|` or inside `$( )`, behind `rtk`, `sudo`, `env`, `timeout` or `VAR=x`,
+  `&&`, `|` or inside `$( )`, behind `rtk` (also `rtk bypass`, `proxy`, `run`,
+  `err`, `test` and `summary`), `sudo`, `env`, `timeout` or `VAR=x`,
   as a path or through PowerShell's `&`, and inside `bash -c` or `pwsh -Command`.
   A name inside a heredoc, a quoted string or an argument (`grep ssh notes.md`) does not.
 - **A local command** is blocked only for a known secret value. Secret shapes
   in a command that does not leave the machine (`echo`, a build) pass.
+
+### Git commits and pushes
+
+Before a `git commit` or `git push` runs, the guard reads what it will send
+and blocks it when that holds a secret or a personal ID.
+
+- **A commit** takes the staged diff; with `-a`, every change to a tracked
+  file; with paths (`git commit -m x -- a.cs`, or `git commit a.cs`), the
+  working-tree content of those paths, plus the staged diff with `-i`.
+- **`git add` in the same command line** runs before the commit does, so the
+  guard replays each one before the commit in the same folder on a copy of the
+  index, with the objects it writes kept in a temporary folder: `git add f &&
+  git commit` is scanned with `f` in it, and the repository's own index and
+  objects are left as they were.
+- **A push** takes every commit no remote-tracking ref holds.
+- **The folder** is the one git runs in: `-C`, read after the variables the
+  line sets to a literal value in its opening assignments
+  (`R=/repo; git -C "$R" commit`), once for each value of a `for` loop over
+  literal words, and relative to the last `cd` before it. `git -c key=value`
+  and `rtk bypass` are seen through.
+- **When the content cannot be read, the call goes ahead with a note**:
+  `coding-agent-guard: could not diff what this git commit sends; its content
+  was not scanned.` That happens when the folder does not exist or still holds
+  a variable the line does not set to a literal value before any other
+  command (`git -C "$HOME/x"`, `date; R=/repo; git -C "$R" push`, a `$( )`
+  value), when
+  a path the commit names holds `$` or a backtick, and when git fails or takes
+  over 10 seconds, such as a first push of a long history. Unlike a guard
+  error, this is a choice: such a call is warned about, not refused.
+- **Not seen:** paths after a commit message given as `$( )` (the staged diff
+  is scanned instead), and a `git add` run from another folder of the same
+  repository.
+- **Cost:** a commit after a `git add` in the same line runs two more git
+  processes. Median of 172 such logged calls replayed on an Apple silicon Mac,
+  where one git process takes about 11 ms (2026-12-11): 45 ms to check, against
+  16 ms when the add was not replayed.
 
 ## Privacy skill
 

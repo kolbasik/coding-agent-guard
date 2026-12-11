@@ -27,8 +27,10 @@ import json
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from types import SimpleNamespace
 
@@ -50,7 +52,7 @@ DEFAULTS = {
                           "Invoke-WebRequest", "Invoke-RestMethod", "iwr", "irm"],
     "outbound_commands": ["curl", "wget", "gh", "glab", "aws", "az", "gcloud", "ssh", "scp", "rsync",
                           "Invoke-WebRequest", "Invoke-RestMethod", "iwr", "irm", "Send-MailMessage",
-                          r"git\s+(?:-C\s+\S+\s+)?(?:commit|push)"],
+                          r"""git(?:\s+-[Cc]\s+(?:"[^"]+"|'[^']+'|\S+))*\s+(?:commit|push)"""],
     "text_commands": [r"gh\s+(?:pr|issue|release)\s+(?:create|edit|comment|review)",
                       r"glab\s+(?:mr|issue)\s+(?:create|update|note)", r"git\b[^;&|]*\bcommit"],
     "text_tools": [],
@@ -116,7 +118,8 @@ NEVER = re.compile(r"(?!)")
 FILE_ARG = re.compile(r"""(?:--(?:body-file|file|input|data-binary|data|upload-file)|-F|-d|-T|-InFile)(?:\s+|=)("[^"]+"|'[^']+'|[^\s;&|]+)""")
 AT_FILE = re.compile(r"""[\s=]@("[^"]+"|'[^']+'|[^\s;&|]+)""")
 CD = re.compile(r"""^\s*(?:cd|pushd|Set-Location|Push-Location|sl)\s+("[^"]+"|'[^']+'|[^\s;&|]+)""", re.I)
-GIT = re.compile(r"""\bgit\b(?:\s+-C\s+(?P<dir>"[^"]+"|'[^']+'|\S+))?\s+(?P<verb>commit|push)\b(?P<rest>[^;&|]*)""")
+GIT = re.compile(r"""\bgit\b(?:\s+(?:-C\s+(?P<dir>"[^"]+"|'[^']+'|\S+)|-c\s+(?:"[^"]+"|'[^']+'|\S+)))*"""
+                 r"""\s+(?P<verb>commit|push|add)\b(?P<rest>.*)""", re.S)
 MAX_FILE = 5 * 1024 * 1024
 
 
@@ -180,6 +183,7 @@ PS_HERESTRING = re.compile(r"@(['\"])\r?\n.*?\r?\n\1@", re.S)
 # Words that run the next word: wrappers, and shell keywords that precede a command.
 WRAPPERS = {"rtk", "sudo", "env", "nohup", "time", "exec", "command", "builtin", "nice", "xargs", "timeout",
             "&", ".", "call", "!", "do", "then", "else", "elif", "if", "while", "until"}
+RTK_RUNNERS = {"bypass", "proxy", "run", "err", "test", "summary"}   # rtk subcommands that run the command after them
 SHELL_PROGRAMS = {"bash", "sh", "zsh", "pwsh", "powershell", "cmd"}
 
 
@@ -253,7 +257,7 @@ def _invoked(segment):
     except ValueError:
         words = segment.split()
     while words and (re.match(r"^[A-Za-z_]\w*=", words[0]) or words[0].lower() in WRAPPERS):
-        words = words[1:]
+        words = words[2 if words[0].lower() == "rtk" and words[1:2] and words[1].lower() in RTK_RUNNERS else 1:]
         while words and (words[0].startswith("-") or re.fullmatch(r"\d+[smhd]?", words[0])):   # sudo -E, timeout 5
             words = words[1:]
     if not words:
@@ -675,10 +679,10 @@ def read_text(path):
     return None if b"\0" in data[:8192] else data.decode("utf-8", "replace")
 
 
-def _git_added(repo, *args):
+def _git_added(repo, *args, env=None):
     try:
         r = subprocess.run(["git", "-C", repo, *args, "--no-color", "-U0"], capture_output=True,
-                           encoding="utf-8", errors="replace", timeout=10)
+                           encoding="utf-8", errors="replace", timeout=10, env=env)
     except subprocess.TimeoutExpired:   # a first push of a long history; the caller warns it was not scanned
         return None
     if r.returncode != 0:
@@ -686,25 +690,126 @@ def _git_added(repo, *args):
     return "\n".join(l[1:] for l in r.stdout.splitlines() if l.startswith("+") and not l.startswith("+++"))
 
 
+def _words(text):
+    """The arguments the shell passes for text: quotes removed, redirections left out."""
+    try:
+        words = shlex.split(text, comments=True)
+    except ValueError:   # cut short at a $( ), which _split makes a command of its own
+        words = text.split()
+    args, target = [], False
+    for word in words:
+        if target:
+            target = False
+        elif re.match(r"\d*(?:[<>]|&>)", word):
+            target = bool(re.fullmatch(r"\d*(?:[<>]+|&>+)-?", word))   # `> file` takes the next word, `2>&1` not
+        else:
+            args.append(word)
+    return args
+
+
+def _commit_reads(words):
+    """What a git commit with these arguments takes: the paths it names, and whether it has -a and -i."""
+    flags, paths, i = set(), [], 0
+    while i < len(words):
+        word, i = words[i], i + 1
+        if word == "--":
+            paths += words[i:]
+            break
+        if word in ("--message", "--file", "--reuse-message", "--reedit-message", "--fixup", "--squash", "--author",
+                    "--date", "--cleanup", "--template", "--trailer", "--pathspec-from-file"):
+            i += 1
+        elif word.startswith("--"):
+            flags.add(word)
+        elif word.startswith("-") and len(word) > 1:
+            for end, letter in enumerate(word[1:], 2):
+                if letter in "mFCct":
+                    i += end == len(word)   # -m msg takes the next word, -mmsg the rest of its own
+                    break
+                flags.add("-" + letter)
+        else:
+            paths.append(word)
+    return paths, bool(flags & {"-a", "--all"}), bool(flags & {"-i", "--include"})
+
+
+def _index_after(repo, adds, tmp):
+    """Environment that shows git the repo's index as the git add commands, given by their arguments, will leave
+    it: a copy of the index with them applied and their new objects in tmp, the repo's own left untouched. None
+    when the copy cannot be made."""
+    try:
+        r = subprocess.run(["git", "-C", repo, "rev-parse", "--git-path", "index", "--git-path", "objects"],
+                           capture_output=True, encoding="utf-8", errors="replace", timeout=10)
+        index, objects = (os.path.join(repo, p) for p in r.stdout.splitlines())   # ValueError when it failed
+        env = {**os.environ, "GIT_INDEX_FILE": os.path.join(tmp, "index"),
+               "GIT_OBJECT_DIRECTORY": os.path.join(tmp, "objects"),
+               "GIT_ALTERNATE_OBJECT_DIRECTORIES": os.path.abspath(objects)}
+        os.mkdir(env["GIT_OBJECT_DIRECTORY"])
+        if os.path.isfile(index):
+            shutil.copyfile(index, env["GIT_INDEX_FILE"])
+        for words in adds:   # one that fails stages on the copy what it stages for real, so its result does not matter
+            subprocess.run(["git", "-C", repo, "add", *words], env=env, stdin=subprocess.DEVNULL, capture_output=True,
+                           timeout=10)
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return None
+    return env
+
+
+def _commit_added(repo, words, adds):
+    """Lines a git commit with these arguments would add, once the git add commands before it have run: the
+    working tree's for the paths it names or for -a, else the index's; None when that cannot be told."""
+    paths, commit_all, include = _commit_reads(words)
+    if any("$" in p or "`" in p for p in paths):   # names the shell has yet to expand
+        return None
+    with tempfile.TemporaryDirectory() as tmp:
+        env = _index_after(repo, adds, tmp) if adds else None
+        if adds and env is None:
+            return None
+        diffs = [_git_added(repo, "diff", "HEAD", "--", *paths, env=env)] if paths else []
+        if include or not paths:
+            diffs.append(_git_added(repo, "diff", "HEAD" if commit_all else "--cached", env=env))
+    return None if None in diffs else "\n".join(diffs)
+
+
+def _loop_values(word, command):
+    """word once for each value a for loop over literal words gives the variable in it; else word alone."""
+    var = re.search(r"\$\{?([A-Za-z_]\w*)\}?", word)
+    loop = var and re.search(r"\bfor\s+" + var.group(1) + r"\s+in\s+([^;\n]*?)\s*[;\n]\s*do\b", command)
+    values = [v.strip("\"'") for v in loop.group(1).split()] if loop else []
+    if not values or not all(_LITERAL_VALUE.fullmatch(v) for v in values):
+        return [word]
+    return [word.replace(var.group(0), v) for v in values]
+
+
 def git_texts(command, cwd, warnings):
-    """Lines a git commit or push in this command would send, added lines only."""
-    texts = []
-    cd = CD.match(command)
-    base = to_path(cd.group(1), cwd) if cd else cwd
-    for m in filter(None, map(GIT.match, command_segments(command))):
-        repo = to_path(m.group("dir"), base) if m.group("dir") else base
-        if m.group("verb") == "commit":
-            commit_all = re.search(r"\s(?:-[a-zA-Z]*a[a-zA-Z]*|--all)\b", m.group("rest"))
-            diff = _git_added(repo, "diff", "HEAD") if commit_all else _git_added(repo, "diff", "--cached")
-        else:
-            # A push sends the commits no remote-tracking ref holds. A diff against one branch (@{u}, or origin/HEAD
-            # for a branch with no upstream) took in every commit the remote already had on its other branches.
-            # --cc adds what a merge itself wrote, not what it merged in.
-            diff = _git_added(repo, "log", "-p", "--cc", "--format=", "HEAD", "--not", "--remotes")
-        if diff is None:
-            warnings.append(f"coding-agent-guard: could not diff what this git {m.group('verb')} sends; its content was not scanned.")
-        else:
-            texts.append(diff)
+    """Lines a git commit or push in this command would send, added lines only. The line's opening variables, a
+    for loop over literal folders, a cd before it and git add commands before a commit in the same folder count."""
+    texts, adds, base = [], [], cwd
+    command = _with_opening_values(command)
+    for segment in command_segments(command):
+        cd = CD.match(segment)
+        if cd:
+            base = to_path(cd.group(1), base)
+            continue
+        m = GIT.match(segment)
+        if not m:
+            continue
+        verb, words = m.group("verb"), _words(m.group("rest"))
+        for folder in _loop_values(m.group("dir"), command) if m.group("dir") else [None]:
+            repo = os.path.normpath(to_path(folder, base) if folder else base)
+            if verb == "add":
+                adds.append((repo, words))
+                continue
+            if verb == "commit":
+                # shortcut: an add in another folder of the same repo is not replayed; compare work-tree tops if seen
+                diff = _commit_added(repo, words, [w for r, w in adds if r == repo])
+            else:
+                # A push sends the commits no remote-tracking ref holds. A diff against one branch (@{u}, or
+                # origin/HEAD for a branch with no upstream) took in every commit the remote already had on its other
+                # branches. --cc adds what a merge itself wrote, not what it merged in.
+                diff = _git_added(repo, "log", "-p", "--cc", "--format=", "HEAD", "--not", "--remotes")
+            if diff is None:
+                warnings.append(f"coding-agent-guard: could not diff what this git {verb} sends; its content was not scanned.")
+            else:
+                texts.append(diff)
     return texts
 
 

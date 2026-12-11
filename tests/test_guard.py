@@ -302,6 +302,32 @@ def push_repo(tmp, on_remote, unpushed):
     return commit("template.yml", unpushed)
 
 
+def write_file(folder, name, text):
+    with open(os.path.join(folder, name), "w") as f:
+        f.write(text)
+
+
+def commit_repo(folder):
+    """A git repo in folder with t.txt committed; returns a function that runs git there."""
+    def git(*args):
+        return subprocess.run(["git", "-C", folder, "-c", "user.email=t@t", "-c", "user.name=t", *args],
+                              check=True, capture_output=True, text=True).stdout
+
+    git("init", "-q")
+    write_file(folder, "t.txt", "x\n")
+    git("add", "t.txt")
+    git("commit", "-q", "-m", "root")
+    return git
+
+
+def staged_secret_repo(folder):
+    """A commit_repo with app.config, holding a fake AWS key, staged."""
+    git = commit_repo(folder)
+    write_file(folder, "app.config", f"key={AWS}\n")
+    git("add", "app.config")
+    return git
+
+
 class OnInputTests(unittest.TestCase):
     def test_outbound_command_with_token_is_denied(self):
         # Arrange
@@ -427,6 +453,123 @@ class OnInputTests(unittest.TestCase):
             result = guard.on_input(event, rules())
         # Assert
         self.assertIn("could not diff what this git push sends", context(result))
+
+    def test_commit_in_folder_from_opening_variable_is_scanned(self):
+        # Arrange
+        with tempfile.TemporaryDirectory() as tmp:
+            staged_secret_repo(tmp)
+            event = bash_call(f'R="{tmp}"; git -C "$R" commit -m "config"')
+            # Act
+            result = guard.on_input(event, rules())
+        # Assert
+        self.assertEqual(decision(result), "deny")
+
+    def test_commit_in_each_folder_of_literal_loop_is_scanned(self):
+        # Arrange
+        with tempfile.TemporaryDirectory() as clean, tempfile.TemporaryDirectory() as tmp:
+            commit_repo(clean)
+            staged_secret_repo(tmp)
+            event = bash_call(f'for r in "{clean}" "{tmp}"; do git -C "$r" commit -m "config"; done')
+            # Act
+            result = guard.on_input(event, rules())
+        # Assert
+        self.assertEqual(decision(result), "deny")
+
+    def test_rtk_bypass_commit_is_scanned(self):
+        # Arrange
+        with tempfile.TemporaryDirectory() as tmp:
+            staged_secret_repo(tmp)
+            event = bash_call(f'rtk bypass git -C "{tmp}" commit -m "config"')
+            # Act
+            result = guard.on_input(event, rules())
+        # Assert
+        self.assertEqual(decision(result), "deny")
+
+    def test_commit_after_git_config_option_is_scanned(self):
+        # Arrange
+        with tempfile.TemporaryDirectory() as tmp:
+            staged_secret_repo(tmp)
+            event = bash_call(f'git -c core.quotepath=off -C "{tmp}" commit -m "config"')
+            # Act
+            result = guard.on_input(event, rules())
+        # Assert
+        self.assertEqual(decision(result), "deny")
+
+    def test_commit_after_cd_later_in_line_scans_that_folder(self):
+        # Arrange
+        with tempfile.TemporaryDirectory() as clean, tempfile.TemporaryDirectory() as tmp:
+            commit_repo(clean)
+            staged_secret_repo(tmp)
+            event = bash_call(f'date; cd "{tmp}" && git commit -m "config"', cwd=clean)
+            # Act
+            result = guard.on_input(event, rules())
+        # Assert
+        self.assertEqual(decision(result), "deny")
+
+    def test_commit_with_heredoc_message_scans_index(self):
+        # Arrange
+        with tempfile.TemporaryDirectory() as tmp:
+            staged_secret_repo(tmp)
+            event = bash_call(f'git -C "{tmp}" commit -q -F - <<\'EOF\'\nconfig\nEOF')
+            # Act
+            result = guard.on_input(event, rules())
+        # Assert
+        self.assertEqual(decision(result), "deny")
+
+    def test_file_added_earlier_in_line_blocks_commit(self):
+        # Arrange
+        with tempfile.TemporaryDirectory() as tmp:
+            commit_repo(tmp)
+            write_file(tmp, "new.config", f"key={AWS}\n")
+            event = bash_call(f'git -C "{tmp}" add new.config && git -C "{tmp}" commit -m "config"')
+            # Act
+            result = guard.on_input(event, rules())
+        # Assert
+        self.assertEqual(decision(result), "deny")
+
+    def test_scanning_earlier_add_leaves_repo_untouched(self):
+        # Arrange
+        with tempfile.TemporaryDirectory() as tmp:
+            git = commit_repo(tmp)
+            write_file(tmp, "notes.txt", "plain\n")
+            objects = git("count-objects")
+            event = bash_call(f'git -C "{tmp}" add notes.txt && git -C "{tmp}" commit -m "notes"')
+            # Act
+            guard.on_input(event, rules())
+            # Assert
+            self.assertEqual((git("diff", "--cached", "--name-only"), git("count-objects")), ("", objects))
+
+    def test_commit_of_named_path_scans_its_working_tree(self):
+        # Arrange
+        with tempfile.TemporaryDirectory() as tmp:
+            commit_repo(tmp)
+            write_file(tmp, "t.txt", f"key={AWS}\n")
+            event = bash_call(f'git -C "{tmp}" commit -m "config" -- t.txt')
+            # Act
+            result = guard.on_input(event, rules())
+        # Assert
+        self.assertEqual(decision(result), "deny")
+
+    def test_commit_all_scans_unstaged_change(self):
+        # Arrange
+        with tempfile.TemporaryDirectory() as tmp:
+            commit_repo(tmp)
+            write_file(tmp, "t.txt", f"key={AWS}\n")
+            event = bash_call(f'git -C "{tmp}" commit -qam "config"')
+            # Act
+            result = guard.on_input(event, rules())
+        # Assert
+        self.assertEqual(decision(result), "deny")
+
+    def test_commit_of_unexpanded_path_is_warned(self):
+        # Arrange
+        with tempfile.TemporaryDirectory() as tmp:
+            commit_repo(tmp)
+            event = bash_call(f'git -C "{tmp}" commit -m "config" -- "$FILE"')
+            # Act
+            result = guard.on_input(event, rules())
+        # Assert
+        self.assertIn("could not diff what this git commit sends", context(result))
 
     def test_warn_rule_warns_without_blocking(self):
         # Arrange
@@ -898,7 +1041,8 @@ class AskTests(unittest.TestCase):
 
     def test_wrapped_commands_still_ask(self):
         # Arrange
-        commands = ["rtk git reset --hard", "bash -c 'git reset --hard'", 'sh -c "cd x && git reset --hard"',
+        commands = ["rtk git reset --hard", "rtk bypass git reset --hard", "bash -c 'git reset --hard'",
+                    'sh -c "cd x && git reset --hard"',
                     "cd /repo && git reset --hard", "sudo -E git reset --hard", "AWS_PROFILE=prod aws s3 ls",
                     "AWS_PROFILE=prod rtk aws s3 ls"]
         # Act
