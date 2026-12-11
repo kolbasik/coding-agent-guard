@@ -73,6 +73,77 @@ def kept(m, kind):
     name = m.groupdict().get("n")
     return bool(name) and bool(NOT_SECRET_NAME.search(name) or NOT_SECRET_VALUE.search(value))
 
+
+# A pipe table, as Markdown or a Confluence wiki page prints it. A page an API returns as one JSON string breaks its
+# rows on an escaped \n.
+_ROW_BREAK = re.compile(r"\r?\n|(?:\\r)?\\n")
+_PIPE = re.compile(r"(?<!\\)\|")
+_WIKI_PIPE = re.compile(r"(?<!\\)\|\|?")   # Confluence wiki markup opens a header cell with ||
+_RULE_ROW = re.compile(r"\s*\|?\s*:?-+:?\s*(?:\|\s*:?-+:?\s*)*\|?\s*")   # | --- | :-: | under a Markdown header
+_WRAPPED = re.compile(r"(\*\*|\*|`|)(.+?)\1", re.S)   # **bold**, *italic*, `code`
+_SECRET_WORD = re.compile(SECRET_WORDS, re.I)
+
+
+def _cells(line, pipe):
+    """(offset, text) of each cell after the line's first pipe; blank text after the last pipe is no cell."""
+    bounds = [m.span() for m in pipe.finditer(line)]
+    cells = [(a, line[a:b]) for (_, a), (b, _) in zip(bounds, bounds[1:])]
+    if bounds and line[bounds[-1][1]:].strip():
+        cells.append((bounds[-1][1], line[bounds[-1][1]:]))
+    return cells
+
+
+def _names_secret(cell):
+    """A header or first cell that names a secret, judged as a key's name is: Password, API key, Client secret."""
+    name = re.sub(r"\s+", "_", re.sub(r"^\W+|\W+$", "", cell))
+    # A Pwd column holds passwords; NOT_SECRET_NAME lets PWD through only as the shell's folder variable.
+    return bool(_SECRET_WORD.search(name)) and (name.lower() == "pwd" or not NOT_SECRET_NAME.search(name))
+
+
+def _secret_in(cell, offset):
+    """(start, end) of the secret in a cell under a secret's name, inside any **bold** or `code`; None when, as for
+    any unquoted value under a secret's name, it is under 6 characters, more than one word (prose), a placeholder,
+    a path, a plain URL or a code expression."""
+    m = _WRAPPED.fullmatch(cell.strip())
+    plain = re.sub(r"\\(.)", r"\1", m.group(2)) if m else ""   # Markdown escapes: \- \! \<
+    if len(plain) < 6 or len(plain.split()) > 1 or PLACEHOLDER.search(plain) or NOT_SECRET_VALUE.search(plain):
+        return None
+    start = offset + len(cell) - len(cell.lstrip()) + m.start(2)
+    return start, start + len(m.group(2))
+
+
+def table_secrets(text):
+    """(start, end) of each value a pipe table files under a secret's name: every cell of a column whose header
+    names a secret, down to the table's end, and the value of a two-cell `| Password | value |` row."""
+    if "|" not in text:
+        return []
+    lines, at = [], 0
+    for m in _ROW_BREAK.finditer(text):
+        lines.append((at, text[at:m.start()]))
+        at = m.end()
+    lines.append((at, text[at:]))
+    cells, i = [], 0   # (offset, text) of each cell under a secret's name
+    while i < len(lines):
+        start, line = lines[i]
+        i += 1
+        if "|" not in line:
+            continue
+        pipe = _WIKI_PIPE if line[line.index("|"):].startswith("||") else _PIPE
+        head = _cells(line, pipe)
+        columns = [k for k, (_, cell) in enumerate(head) if _names_secret(cell)]
+        rule = bool(columns) and i < len(lines) and bool(_RULE_ROW.fullmatch(lines[i][1]))
+        if columns and (rule or pipe is _WIKI_PIPE):
+            i += rule
+            while i < len(lines) and lines[i][1].lstrip().startswith("|"):
+                row_start, row = lines[i]
+                i += 1
+                row_cells = _cells(row, pipe)
+                cells += [(row_start + row_cells[k][0], row_cells[k][1]) for k in columns if k < len(row_cells)]
+        elif line.lstrip().startswith("|") and len(head) == 2 and _names_secret(head[0][1]):
+            cells.append((start + head[1][0], head[1][1]))
+    return [span for span in (_secret_in(cell, offset) for offset, cell in cells) if span]
+
+
 HETU = re.compile(r"\b(\d{2})(\d{2})(\d{2})[-+A-FU-Y](\d{3})([0-9A-FHJ-NPR-Y])\b")
 HETU_CHECK = "0123456789ABCDEFHJKLMNPRSTUVWXY"
 
@@ -110,6 +181,9 @@ def redact(text, known, patterns=DEFAULT):
 
     for kind, rx in patterns:
         text = rx.sub(lambda m, k=kind: pattern(m, k), text)
+    for start, end in reversed(table_secrets(text)):
+        kinds.append("password")
+        text = text[:start] + "[REDACTED:password]" + text[end:]
 
     def hetu(m):
         if not _hetu_valid(m):

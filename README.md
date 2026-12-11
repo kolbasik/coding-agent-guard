@@ -35,6 +35,10 @@ It never checks your own prompts.
   `--password value` flag. A name that only refers to a secret (`SECRET_ID`,
   `TOKEN_FILE`, `NextToken`, `input_tokens`, `PublicKeyToken`), and a path, a
   plain URL or a code expression under a secret's name, are left alone.
+- **Secret tables:** in a Markdown or Confluence pipe table, also one inside a
+  JSON string, each one-word cell of a column whose header names a secret by
+  those words, down to the table's end, and the value of a two-cell
+  `| Password | value |` row; `**bold**` and `` `code` `` are looked inside.
 - **Known values:** any environment variable whose name contains token, secret,
   password, api key, private key or credential, plus Windows Credential Manager
   entries or macOS keychain generic passwords you list. These match exactly, whatever their shape.

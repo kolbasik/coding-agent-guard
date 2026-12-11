@@ -1,4 +1,5 @@
 """Fake tokens are assembled at runtime so secret scanners never see a literal one here."""
+import json
 import os
 import sys
 import unittest
@@ -287,6 +288,95 @@ class SecretNameTests(unittest.TestCase):
     def test_transcript_scrub_finds_what_redact_finds(self):
         # Arrange
         text = f"SECRET_ID=prod/db-1 APP_REPORTSERVER_PASSWORD={PW}"
+        # Act
+        found = transcript.secrets(text, [], leaks.DEFAULT)
+        # Assert
+        self.assertEqual(found, [("password", PW)])
+
+
+TABLE = f"| User | Password | Organisation |\n|---|---|---|\n| admin-se | {PW} | Org A |"
+
+
+class PipeTableTests(unittest.TestCase):
+    """A pipe table whose header names a secret, as a wiki page lists test logins, has that column redacted."""
+
+    def test_markdown_table_password_column_is_redacted(self):
+        # Arrange
+        text = TABLE
+        # Act
+        cleaned, kinds = leaks.redact(text, [])
+        # Assert
+        self.assertEqual((cleaned, kinds), (TABLE.replace(PW, "[REDACTED:password]"), ["password"]))
+
+    def test_table_in_one_line_json_string_is_redacted(self):
+        # Arrange
+        text = json.dumps({"body": f"Test logins\n\n{TABLE}\n\nAsk the PO."})
+        # Act
+        cleaned, _ = leaks.redact(text, [])
+        # Assert
+        self.assertEqual(cleaned, text.replace(PW, "[REDACTED:password]"))
+
+    def test_bold_cell_with_markdown_escapes_is_redacted_inside_its_stars(self):
+        # Arrange
+        escaped = PW.replace("-", "\\-") + "\\!"
+        text = f"| **User** | **Password** |\n|---|---|\n| **admin\\-se** | **{escaped}** |"
+        # Act
+        cleaned, _ = leaks.redact(text, [])
+        # Assert
+        self.assertEqual(cleaned.splitlines()[2], "| **admin\\-se** | **[REDACTED:password]** |")
+
+    def test_secret_columns_first_and_third_are_redacted(self):
+        # Arrange
+        text = (f"| Pwd | User | API key |\n| :-- | --- | --- |\n"
+                f"| {PW} | admin-se | {PW}-key |\n| {PW}2 | admin-se | {PW}-key2 |")
+        # Act
+        cleaned, _ = leaks.redact(text, [])
+        # Assert
+        self.assertEqual(cleaned.splitlines()[2:], ["| [REDACTED:password] | admin-se | [REDACTED:password] |"] * 2)
+
+    def test_confluence_wiki_table_is_redacted(self):
+        # Arrange
+        text = f"||User||Password||\n|admin-se|{PW}|"
+        # Act
+        cleaned, _ = leaks.redact(text, [])
+        # Assert
+        self.assertEqual(cleaned, "||User||Password||\n|admin-se|[REDACTED:password]|")
+
+    def test_two_cell_password_row_is_redacted(self):
+        # Arrange
+        text = f"| Name | Value |\n|---|---|\n| Login | admin-se |\n| **Password** | {PW} |"
+        # Act
+        cleaned, _ = leaks.redact(text, [])
+        # Assert
+        self.assertEqual(cleaned.splitlines()[3], "| **Password** | [REDACTED:password] |")
+
+    def test_table_without_secret_column_is_kept(self):
+        # Arrange
+        text = f"| User | Password hint | Role |\n|---|---|---|\n| admin-se | first-pet-1 | {PW} |"
+        # Act
+        cleaned, kinds = leaks.redact(text, [])
+        # Assert
+        self.assertEqual((cleaned, kinds), (text, []))
+
+    def test_placeholder_cells_are_kept(self):
+        # Arrange
+        text = "| User | Password |\n|---|---|\n| admin-se | <password> |\n| buyer-fi | \\$\\{BUYER_PASSWORD\\} |"
+        # Act
+        _, kinds = leaks.redact(text, [])
+        # Assert
+        self.assertEqual(kinds, [])
+
+    def test_prose_and_code_names_under_secret_header_are_kept(self):
+        # Arrange
+        text = "| Check | Pass condition | Token |\n|---|---|---|\n| login | Returns 200 with body | `GITHUB_TOKEN` |"
+        # Act
+        _, kinds = leaks.redact(text, [])
+        # Assert
+        self.assertEqual(kinds, [])
+
+    def test_transcript_scrub_finds_table_secret(self):
+        # Arrange
+        text = TABLE
         # Act
         found = transcript.secrets(text, [], leaks.DEFAULT)
         # Assert

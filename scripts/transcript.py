@@ -72,6 +72,7 @@ def secrets(text, known, patterns):
                 found.append((kind, m.group(0)))
             elif not leaks.kept(m, kind):
                 found.append((kind, m.group("v")))
+    found += [("password", text[start:end]) for start, end in leaks.table_secrets(text)]
     found += [("fi-personal-id", m.group(0)) for m in leaks.HETU.finditer(text) if leaks._hetu_valid(m)]
     return found
 
