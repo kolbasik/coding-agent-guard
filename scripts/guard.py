@@ -1283,11 +1283,15 @@ def sweep(argv):
 
     cfg = load_config()
     known, patterns = known_secrets(cfg), build_rules(cfg, []).patterns
-    started, size, copied = time.time(), 0, 0
+    started, size, copied, gone = time.time(), 0, 0, 0
     kinds, folders, totals, skipped_in = collections.Counter(), collections.Counter(), collections.Counter(), []
     for path, folder in sorted(files.items()):
-        size += os.path.getsize(path)
-        found = transcript.scrub(path, None, known, patterns, mask=False)
+        try:   # a sweep over a live projects folder takes minutes; a session can delete a transcript meanwhile
+            size += os.path.getsize(path)
+            found = transcript.scrub(path, None, known, patterns, mask=False)
+        except FileNotFoundError:
+            gone += 1
+            continue
         if found and found["rows"] and args.mask:
             copy = os.path.join(backup, os.path.splitdrive(path)[1].lstrip("\\/"))
             if not copied:
@@ -1311,6 +1315,8 @@ def sweep(argv):
           f"{totals['rows']} rows {'masked' if args.mask else 'to mask'}; {totals['skipped']} rows "
           f"{'left' if args.mask else 'to leave'} as written because masking would break their JSON; "
           f"{totals['thinking']} finds in thinking blocks left as written.")
+    if gone:
+        print(f"{gone} transcripts were gone by the time the sweep reached them.")
     for label, counts in (("Kinds (transcripts each is in)", kinds), ("Folders (transcripts with finds)", folders)):
         if counts:
             print(f"{label}:")

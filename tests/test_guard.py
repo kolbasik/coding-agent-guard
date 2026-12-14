@@ -2070,6 +2070,16 @@ class SweepTests(unittest.TestCase):
                           re.search(r"1\s+-work-app", run.stdout) is not None),
                          (False, True, True, True))
 
+    def test_dry_run_skips_transcript_gone_before_its_turn(self):
+        # Arrange: a dangling .jsonl link stands for a transcript a session deleted after the sweep listed it
+        os.symlink(os.path.join(self.home.name, "deleted.jsonl"), os.path.join(os.path.dirname(self.path), "gone.jsonl"))
+        # Act
+        run = self.run_sweep()
+        # Assert
+        self.assertEqual((run.returncode, "1 transcripts hold 1 finds" in run.stdout,
+                          "1 transcripts were gone by the time the sweep reached them." in run.stdout),
+                         (0, True, True))
+
     def test_mask_masks_the_transcript_in_place(self):
         # Arrange
         size = os.path.getsize(self.path)
