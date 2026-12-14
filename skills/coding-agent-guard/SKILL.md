@@ -204,6 +204,14 @@ Rebuild it in the coding-agent-guard repo with `uv venv --managed-python --pytho
 interpreter stays in the repo. Then reinstall the benchmark packages if they are
 needed (`setup-server.sh` lists them).
 
+## When a sweep misses values the workspace stores
+
+`scripts/run sweep` reads a project's settings only from `CLAUDE_PROJECT_DIR`,
+which a terminal or an agent's shell leaves unset, so the workspace's
+`credential_manager_filters` never load and its stored values are not matched.
+Read the sweep's `Project settings:` line before trusting its counts: `none`
+means re-run it with `CLAUDE_PROJECT_DIR` set to the workspace root.
+
 ## When model notes stop appearing
 
 The hook falls back to pattern checks when the scoring server does not answer,

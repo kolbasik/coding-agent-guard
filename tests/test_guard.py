@@ -1,4 +1,6 @@
 """Fake tokens are assembled at runtime so secret scanners never see a literal one here."""
+import contextlib
+import io
 import json
 import os
 import re
@@ -2267,6 +2269,30 @@ class SweepTests(unittest.TestCase):
                           re.search(r"1\s+github-token", run.stdout) is not None,
                           re.search(r"1\s+-work-app", run.stdout) is not None),
                          (False, True, True, True))
+
+    def test_unset_project_dir_says_to_set_it(self):
+        # Arrange: setUp removed CLAUDE_PROJECT_DIR, as in a terminal or an agent's shell
+        # Act
+        run = self.run_sweep()
+        # Assert
+        self.assertRegex(run.stdout, r"Project settings: none read, CLAUDE_PROJECT_DIR is unset; \d+ known values "
+                                     r"loaded .*Set CLAUDE_PROJECT_DIR to the workspace root")
+
+    @unittest.skipUnless(sys.platform == "darwin" or os.name == "nt", "stored values are read on macOS and Windows")
+    def test_project_settings_file_and_known_value_count_are_named(self):
+        # Arrange: a workspace whose settings list a store filter; the stubbed reader keeps the real store untouched
+        workspace = os.path.join(self.home.name, "workspace")
+        settings = os.path.join(workspace, ".coding-agent-guard", "settings.json")
+        self.write(settings, json.dumps({"credential_manager_filters": ["secrets/*"]}))
+        reader = __import__("credman" if os.name == "nt" else "keychain")
+        env = {"HOME": self.home.name, "USERPROFILE": self.home.name, "CLAUDE_PROJECT_DIR": workspace}
+        out = io.StringIO()
+        with mock.patch.dict(os.environ, env, clear=True), contextlib.redirect_stdout(out), \
+                mock.patch.object(reader, "secret_values", return_value=["Fake-Stored-1", "Fake-Stored-2"]):
+            # Act
+            guard.sweep([self.path])
+        # Assert
+        self.assertIn(f"Project settings: {settings}; 2 known values loaded", out.getvalue())
 
     def test_dry_run_skips_transcript_gone_before_its_turn(self):
         # Arrange: a dangling .jsonl link stands for a transcript a session deleted after the sweep listed it

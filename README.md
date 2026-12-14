@@ -738,7 +738,11 @@ It reads every transcript under `~/.claude/projects` (or the files and folders
 named) from its start, ignoring and keeping the hook's offsets, and prints the
 kinds found, the transcripts per kind and per folder, the rows it masks or
 would mask, the rows it leaves because masking would break their JSON, and the
-finds in thinking blocks; never a value or a row. With `--mask` it first copies
+finds in thinking blocks; never a value or a row. It also names the project
+settings file it read, or none, and how many known values it loaded. Run from
+a shell, a sweep applies a workspace's rules and stored values
+(`credential_manager_filters`) only with `CLAUDE_PROJECT_DIR` set to the
+workspace root: `CLAUDE_PROJECT_DIR=~/work sh scripts/run sweep`. With `--mask` it first copies
 each transcript it changes into a new owner-only folder,
 `~/.claude/backups/coding-agent-guard-sweep-<date>-<time>` unless `--backup`
 names another one that does not exist yet. **The backup holds the raw values:**

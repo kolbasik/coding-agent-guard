@@ -1409,6 +1409,16 @@ def sweep(argv):
 
     print(f"{'Masked in place' if args.mask else 'Dry run, nothing written'}: read {len(files)} transcripts, "
           f"{size / 1e6:.1f} MB, in {time.time() - started:.0f} s.")
+    # Run from a shell, CLAUDE_PROJECT_DIR is often unset, and the workspace's store filters silently never load.
+    project = os.environ.get("CLAUDE_PROJECT_DIR")
+    settings = project_config(project) if project else None
+    loaded = f"{len(known)} known values loaded (stored entries and secret-named environment variables)"
+    if settings:
+        print(f"Project settings: {settings}; {loaded}.")
+    else:
+        where = f"none in {project}" if project else "none read, CLAUDE_PROJECT_DIR is unset"
+        print(f"Project settings: {where}; {loaded}. Set CLAUDE_PROJECT_DIR to the workspace root so its rules "
+              "and stored values apply.")
     print(f"{totals['transcripts']} transcripts hold {totals['values']} finds; "
           f"{totals['rows']} rows {'masked' if args.mask else 'to mask'}; {totals['skipped']} rows "
           f"{'left' if args.mask else 'to leave'} as written because masking would break their JSON; "
