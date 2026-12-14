@@ -6,6 +6,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -15,6 +16,7 @@ REPO = os.path.dirname(os.path.abspath(SCRIPTS))
 REPO_IN_TEMP = bool(re.search(r"/(?:tmp|temp|downloads)/|/var/folders/", REPO.replace("\\", "/").lower() + "/"))
 sys.path.insert(0, SCRIPTS)
 import guard  # noqa: E402
+import isolated_store  # noqa: E402
 
 GITHUB = "gh" + "p_" + "A1b2C3d4" * 5
 AWS = "AK" + "IA" + "ABCDEFGH23456789"
@@ -22,6 +24,11 @@ KNOWN = "s3cret-Known-Value"
 HETU = "131052-308T"
 OFFER_BLOCK = {"name": "offer", "pattern": "(?i)let me know if", "message": "contains an offer", "block": True}
 VAULT_BLOCK = {"name": "vault", "pattern": "guard-vault", "message": "names the vault", "block": True}
+PASSWORD = "Fa" + "ke-9x!Qw" + "z7"   # a password no rule reads in 3:**value**;
+
+
+STORE = isolated_store.STORE
+setUpModule, tearDownModule = isolated_store.isolate, isolated_store.restore   # no test reaches the keychain
 
 
 def rules(known=(), **extra):
@@ -1015,6 +1022,166 @@ class OutsideFileTests(unittest.TestCase):
         self.assertEqual(written, ["a.diff", "b.json", "c.html", "d.bin", "e.zip", "f.md", "g.htm", "h.txt"])
 
 
+    def test_outside_command_writes_are_remembered_with_injection_checks_off(self):
+        # Arrange
+        event = {**bash_output("", command="gh pr diff 7 > notes/pr.diff"), "cwd": "/repo", "session_id": "s1"}
+        with tempfile.TemporaryDirectory() as state, mock.patch.object(guard, "OUTSIDE_WRITES", state):
+            # Act
+            guard.on_output(event, rules(injection_checks=False))
+            written = guard.written_by_outside("s1")
+        # Assert
+        self.assertEqual(written, {os.path.realpath("/repo/notes/pr.diff")})
+
+
+def updated(result):
+    return (result or {}).get("hookSpecificOutput", {}).get("updatedToolOutput")
+
+
+class ReadRewriteTests(unittest.TestCase):
+    """What Read shows of a file an outside command of the session wrote is redacted; any other file is left as read."""
+
+    def setUp(self):
+        STORE.items.clear()
+        shutil.rmtree(guard.LEARNED, ignore_errors=True)
+        guard.remember_writes("s1", ["/repo/notes/page.json"])
+        self.response = {"type": "text", "file": {"filePath": "/repo/notes/page.json",
+                                                  "content": f"DB_PASSWORD={PASSWORD}",
+                                                  "numLines": 1, "startLine": 1, "totalLines": 1}}
+
+    def tearDown(self):
+        shutil.rmtree(guard.OUTSIDE_WRITES, ignore_errors=True)
+
+    def test_read_of_file_outside_command_wrote_is_redacted_in_reads_shape(self):
+        # Arrange
+        event = {**read_call("/repo/notes/page.json", cwd="/repo"), "session_id": "s1", "tool_response": self.response}
+        # Act
+        result = guard.on_output(event, rules(injection_checks=False))
+        # Assert
+        file = {**self.response["file"], "content": "DB_PASSWORD=[REDACTED:password]"}
+        self.assertEqual(updated(result), {**self.response, "file": file})
+
+    def test_read_of_that_file_answered_with_plain_text_is_left_as_read(self):
+        # Arrange
+        event = {**read_call("/repo/notes/page.json", cwd="/repo"), "session_id": "s1",
+                 "tool_response": f"DB_PASSWORD={PASSWORD}"}
+        # Act
+        result = guard.on_output(event, rules(injection_checks=False))
+        # Assert
+        self.assertIsNone(result)
+
+    def test_read_of_that_file_in_another_session_is_left_as_read(self):
+        # Arrange
+        event = {**read_call("/repo/notes/page.json", cwd="/repo"), "session_id": "s2", "tool_response": self.response}
+        # Act
+        result = guard.on_output(event, rules(injection_checks=False))
+        # Assert
+        self.assertIsNone(result)
+
+
+@unittest.skipUnless(sys.platform == "darwin", "learned values are kept in the macOS keychain")
+class LearnedValueTests(unittest.TestCase):
+    """A value output had redacted is redacted again later in the session, in any form, and kept only in the keychain."""
+
+    def setUp(self):
+        STORE.items.clear()
+        shutil.rmtree(guard.LEARNED, ignore_errors=True)
+        self.tmp = tempfile.TemporaryDirectory()
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def output(self, stdout, command="echo x", session="s1"):
+        event = {**bash_output(stdout, command=command), "cwd": self.tmp.name, "session_id": session}
+        return guard.on_output(event, rules())
+
+    def page(self):
+        path = os.path.join(self.tmp.name, "page.md")
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(f"| User | Password |\n|---|---|\n| admin | {PASSWORD} |\n")
+        return path
+
+    def test_value_redacted_once_is_redacted_later_where_no_rule_reads_it(self):
+        # Arrange
+        self.output(f"DB_PASSWORD={PASSWORD}")
+        # Act
+        result = self.output(f"3:**{PASSWORD}**;", command="awk -F'|' '{print NR}' page.md")
+        # Assert
+        self.assertEqual(updated(result)["stdout"], "3:**[REDACTED:known-secret]**;")
+
+    def test_learned_value_stays_in_its_session(self):
+        # Arrange
+        self.output(f"DB_PASSWORD={PASSWORD}")
+        # Act
+        result = self.output(f"3:**{PASSWORD}**;", session="s2")
+        # Assert
+        self.assertIsNone(result)
+
+    def test_values_of_page_outside_command_saved_are_redacted_when_printed_later(self):
+        # Arrange
+        page = self.page()
+        self.output("", command=f"curl -s -o {page} https://wiki.example.com/page")
+        # Act
+        result = self.output(f"3:**{PASSWORD}**;", command=f"awk -F'|' '{{print NR}}' {page}")
+        # Assert
+        self.assertEqual(updated(result)["stdout"], "3:**[REDACTED:known-secret]**;")
+
+    def test_values_of_saved_page_are_redacted_in_the_command_that_saved_it(self):
+        # Arrange
+        page = self.page()
+        command = f"curl -s -o {page} https://wiki.example.com/page && awk -F'|' '{{print NR}}' {page}"
+        # Act
+        result = self.output(f"3:**{PASSWORD}**;", command=command)
+        # Assert
+        self.assertEqual(updated(result)["stdout"], "3:**[REDACTED:known-secret]**;")
+
+    def test_learned_values_are_kept_in_the_keychain_and_no_plain_file(self):
+        # Arrange
+        self.output(f"DB_PASSWORD={PASSWORD}")
+        # Act
+        files = [os.path.join(folder, name) for root in (guard.LEARNED, guard.OUTSIDE_WRITES) if os.path.isdir(root)
+                 for folder, _, names in os.walk(root) for name in names]
+        # Assert
+        in_files = [path for path in files if PASSWORD in open(path, encoding="utf-8").read()]
+        self.assertEqual((in_files, PASSWORD in STORE.items[(guard.LEARNED_SERVICE, "s1")]), ([], True))
+
+    def test_list_past_its_size_drops_its_oldest_values(self):
+        # Arrange
+        values = [f"Value-{n:04d}-x" for n in range(300)]
+        # Act
+        guard.remember_values("s1", [], values, [])
+        # Assert
+        stored = STORE.items[(guard.LEARNED_SERVICE, "s1")]
+        kept = json.loads(stored)
+        self.assertEqual((len(stored) <= guard.LEARNED_BYTES, kept[-1], values[0] in kept), (True, values[-1], False))
+
+    def test_session_end_forgets_its_values_and_stale_ones(self):
+        # Arrange
+        for session in ("s1", "s-old", "s2"):
+            guard.remember_values(session, [], [PASSWORD + session], [])
+        old = time.time() - (guard.LEARNED_DAYS + 1) * 86400
+        os.utime(os.path.join(guard.LEARNED, "s-old"), (old, old))
+        # Act
+        guard.forget_values("s1")
+        # Assert
+        self.assertEqual(([a for _, a in STORE.items], os.listdir(guard.LEARNED)), (["s2"], ["s2"]))
+
+    def test_transcript_scrub_masks_learned_values(self):
+        # Arrange
+        path = os.path.join(self.tmp.name, "session.jsonl")
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(transcript_row(f"3:**{PASSWORD}**;"))
+        guard.remember_values("s1", [], [PASSWORD], [])
+        event = {"session_id": "s1", "transcript_path": path, "hook_event_name": "Stop"}
+        with mock.patch.dict(os.environ, {"CLAUDE_PROJECT_DIR": self.tmp.name}), \
+                mock.patch.object(guard, "SCRUB_STATE", os.path.join(self.tmp.name, "scrub")), \
+                mock.patch.object(guard, "load_config", guard.default_config):
+            # Act
+            guard.scrub_transcript(event)
+        # Assert
+        with open(path, encoding="utf-8") as f:
+            self.assertNotIn(PASSWORD, f.read())
+
+
 GIT_RESET = {"name": "reset-hard", "pattern": r"git\s+(?:-C\s+\S+\s+)?reset\b.*\s--hard\b", "message": "discards uncommitted changes"}
 AWS_PROD = {"name": "aws-prod", "pattern": r"AWS_PROFILE=\S*prod|aws\b.*--profile[\s=]+\S*prod"}
 CD_COMPOUND = {"name": "cd-compound", "pattern": r"cd\s+\S+\s*(?:&&|;)", "message": "chains cd with a command"}
@@ -1670,6 +1837,24 @@ class HookProcessTests(unittest.TestCase):
         # Assert
         self.assertEqual(started, [True, False])
 
+    @unittest.skipUnless(shutil.which("sh") and os.name != "nt", "needs sh")
+    def test_launcher_with_injection_checks_off_hands_python_only_reads_of_files_outside_commands_wrote(self):
+        # Arrange
+        with tempfile.TemporaryDirectory() as tmp:
+            run = self.fake_launcher(tmp)
+            self.write_settings(os.path.join(tmp, ".claude", "coding-agent-guard"), {"injection_checks": False})
+            os.makedirs(os.path.join(tmp, "notes"))
+            os.makedirs(os.path.join(tmp, ".claude", "coding-agent-guard", "outside-writes"))
+            with open(os.path.join(tmp, ".claude", "coding-agent-guard", "outside-writes", "s1.txt"), "w") as f:
+                f.write(os.path.realpath(os.path.join(tmp, "notes", "page.json")) + "\n")
+            reads = [("notes/page.json", "s1"), ("notes/app.ts", "s1"), ("notes/page.json", "s2")]
+            events = [json.dumps({**read_call(os.path.join(tmp, path), cwd=tmp), "session_id": sid})
+                      for path, sid in reads]
+            # Act
+            started = [bool(self.launch(run, event, tmp, mode="read-in")) for event in events]
+        # Assert
+        self.assertEqual(started, [True, False, False])
+
     def write_settings(self, folder, settings):
         os.makedirs(folder, exist_ok=True)
         with open(os.path.join(folder, "settings.json"), "w") as f:
@@ -2010,6 +2195,18 @@ class TranscriptScrubHookTests(unittest.TestCase):
         run = self.run_hook("SessionEnd", cwd=self.home.name)
         # Assert
         self.assertEqual((run.returncode, self.transcript()), (0, original))
+
+    @unittest.skipUnless(sys.platform == "darwin", "learned values are kept in the macOS keychain")
+    def test_session_end_drops_the_sessions_learned_list(self):
+        # Arrange: under this HOME `security` finds no keychain, so only the list's marker shows what was dropped
+        learned = os.path.join(self.home.name, ".claude", "coding-agent-guard", "learned")
+        os.makedirs(learned)
+        for session in ("s1", "s2"):
+            open(os.path.join(learned, session), "w").close()
+        # Act
+        self.run_hook("SessionEnd")
+        # Assert
+        self.assertEqual(os.listdir(learned), ["s2"])
 
     def test_stop_and_session_end_hooks_run_the_scrub(self):
         # Arrange

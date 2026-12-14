@@ -3,7 +3,12 @@
 Never returns a matched value, only its kind, so a caller can report a finding
 without repeating the leak.
 """
+import base64
+import functools
+import html
+import json
 import re
+import urllib.parse
 
 # Words that mark a key as holding a secret wherever they sit in its name: DB_PASSWORD, clientSecret, X-Api-Key.
 SECRET_WORDS = (r"passw(?:or)?d|pwd|passphrase|(?<![a-z])pass(?![a-z])|secret|token|api[_-]?key|access[_-]?key|private[_-]?key"
@@ -100,13 +105,20 @@ def _names_secret(cell):
     return bool(_SECRET_WORD.search(name)) and (name.lower() == "pwd" or not NOT_SECRET_NAME.search(name))
 
 
+# A name rather than a password: words joined by _ . / : or -, or CamelCase words, a version digit allowed. Measured
+# on bench/secrets (2026-12-14): skipping such cells kept all 104 of 120 table finds that were passwords and dropped
+# all 62 identifier tables (test-case IDs, secret names, config keys); it lets passphrases such as river-stone-42 by.
+IDENTIFIER = re.compile(r"[A-Za-z][A-Za-z0-9]*(?:[_./:-][A-Za-z0-9]+)+|(?:[A-Z][a-z]+){2,}[A-Z]?\d*")
+
+
 def _secret_in(cell, offset):
     """(start, end) of the secret in a cell under a secret's name, inside any **bold** or `code`; None when, as for
     any unquoted value under a secret's name, it is under 6 characters, more than one word (prose), a placeholder,
-    a path, a plain URL or a code expression."""
+    a path, a plain URL or a code expression, and when it is shaped like an identifier."""
     m = _WRAPPED.fullmatch(cell.strip())
     plain = re.sub(r"\\(.)", r"\1", m.group(2)) if m else ""   # Markdown escapes: \- \! \<
-    if len(plain) < 6 or len(plain.split()) > 1 or PLACEHOLDER.search(plain) or NOT_SECRET_VALUE.search(plain):
+    if (len(plain) < 6 or len(plain.split()) > 1 or PLACEHOLDER.search(plain) or NOT_SECRET_VALUE.search(plain)
+            or IDENTIFIER.fullmatch(m.group(2))):
         return None
     start = offset + len(cell) - len(cell.lstrip()) + m.start(2)
     return start, start + len(m.group(2))
@@ -161,21 +173,25 @@ def _hetu_valid(m):
     return 1 <= int(dd) <= 31 and 1 <= int(mm) <= 12 and HETU_CHECK[int(dd + mm + yy + n) % 31] == check
 
 
-def redact(text, known, patterns=DEFAULT):
-    """Return (text, kinds) with known secret values, secret-shaped values and personal IDs replaced."""
-    kinds = []
+def redact(text, known, patterns=DEFAULT, values=None):
+    """Return (text, kinds) with known secret values, secret-shaped values and personal IDs replaced. values, when
+    given, gets each value replaced."""
+    kinds, values = [], [] if values is None else values
     for value in known:
         if value in text:
             text = text.replace(value, "[REDACTED:known-secret]")
             kinds.append("known-secret")
+            values.append(value)
 
     def pattern(m, kind):
         if "v" not in m.re.groupindex:
             kinds.append(kind)
+            values.append(m.group(0))
             return f"[REDACTED:{kind}]"
         if kept(m, kind):
             return m.group(0)
         kinds.append(kind)
+        values.append(m.group("v"))
         start, end = m.start("v") - m.start(), m.end("v") - m.start()
         return m.group(0)[:start] + f"[REDACTED:{kind}]" + m.group(0)[end:]
 
@@ -183,15 +199,150 @@ def redact(text, known, patterns=DEFAULT):
         text = rx.sub(lambda m, k=kind: pattern(m, k), text)
     for start, end in reversed(table_secrets(text)):
         kinds.append("password")
+        values.append(text[start:end])
         text = text[:start] + "[REDACTED:password]" + text[end:]
 
     def hetu(m):
         if not _hetu_valid(m):
             return m.group(0)
         kinds.append("fi-personal-id")
+        values.append(m.group(0))
         return "[REDACTED:fi-personal-id]"
 
     return HETU.sub(hetu, text), kinds
+
+
+# --- Tool output only: what a tool printed, never what a call sends (bench/secrets measured these on output) -----------
+# Password hashes: bcrypt, crypt (MD5, SHA, yescrypt, Apache), Argon2, Apache Shiro, Django, ASP.NET Core Identity.
+PASSWORD_HASH = (r"\$2[abxy]?\$\d{2}\$[./A-Za-z0-9]{53}"
+                 r"|\$(?:1|5|6|y|apr1)\$[./A-Za-z0-9]{2,}\$[./A-Za-z0-9]{8,}"
+                 r"|\$argon2(?:id|i|d)\$v=\d+\$m=\d+,t=\d+,p=\d+\$[A-Za-z0-9+/=]+\$[A-Za-z0-9+/=]+"
+                 r"|\$shiro1\$[A-Z0-9-]+\$\d+\$[A-Za-z0-9+/=]+\$[A-Za-z0-9+/=]+"
+                 r"|\bpbkdf2_sha(?:256|1)\$\d+\$[A-Za-z0-9./+=]+\$[A-Za-z0-9./+=]+"
+                 r"|\bAQAAAA[A-Za-z0-9+/]{60,}={0,2}")
+_PAIR = r'\s*,\s*"[^"]+"\s*:\s*(?:"[^"]*"|[\w.-]+)'   # another scalar pair between the name and the value
+OUTPUT_PATTERNS = [
+    ("password-hash", PASSWORD_HASH),
+    # {"name": "DB_PASSWORD", "insecure_value": "…"}: the value beside a JSON name or key that names a secret, as the
+    # XML pair rule reads <add key=… value=…>
+    ("password", rf'(?i)"(?:name|key|parameterkey)"\s*:\s*"(?P<n>[^"]*?(?:{SECRET_WORDS})[^"]*)"(?:{_PAIR}){{0,3}}'
+                 rf'\s*,\s*"(?:value|insecure_value|secure_value|parametervalue)"\s*:\s*"(?P<v>[^"]{{6,}})"'),
+]
+EMAIL = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
+# Test and placeholder addresses, the allowance bench/secrets/corpus.py labels by: keep the two in step.
+TEST_EMAIL = re.compile(r"^first\.last@|@example\.(?:com|org)$|\.test$|@(?:users\.)?noreply\.github\.com$")
+PHONE = re.compile(r"\+[0-9]{2,3}[ -]?[0-9]{2,4}[ -]?[0-9]{3,}")   # international form only
+# A command that prints a secret-named variable or reads a secret store prints the value bare.
+SECRET_READ_VAR = re.compile(r"(?:\bprintenv\s+|\$env:|\$\{?|GetEnvironmentVariable\(\s*['\"])(?P<n>[A-Za-z_]\w*)")
+SECRET_STORE_READ = re.compile(
+    r"aws\s+ssm\s+get-parameters?\b.*--with-decryption|aws\s+secretsmanager\s+get-secret-value"
+    r"|security\s+find-(?:generic|internet)-password\b.*\s-w\b|kubectl\s+get\s+secrets?\b.*jsonpath"
+    r"|az\s+keyvault\s+secret\s+show|gcloud\s+secrets\s+versions\s+access|\bvault\s+kv\s+get\b.*-field|\bop\s+read\b")
+_GAP = re.compile(r"\s+|<[^>]*>|\*\*|`")   # what splits a value in output: a wrapped line, <wbr>, **bold**
+
+
+def personal_data(text):
+    """(kind, start, end) of each e-mail address outside test domains and each international phone number."""
+    return ([("email", *m.span()) for m in EMAIL.finditer(text) if not TEST_EMAIL.search(m.group())]
+            + [("phone", *m.span()) for m in PHONE.finditer(text)])
+
+
+def bare_values(command, text):
+    """(start, end) of each line that is one word of 6 or more characters, not all digits, when command prints a
+    secret-named variable or reads a secret store."""
+    names = [m.group("n") for m in SECRET_READ_VAR.finditer(command)]
+    if not (any(_SECRET_WORD.search(n) and not NOT_SECRET_NAME.search(n) for n in names)
+            or SECRET_STORE_READ.search(command)):
+        return []
+    out, at = [], 0
+    for line in text.splitlines(keepends=True):
+        word = line.strip()
+        if len(word) >= 6 and " " not in word and not word.isdigit() and "[REDACTED:" not in word:
+            start = at + line.index(word)
+            out.append((start, start + len(word)))
+        at += len(line)
+    return out
+
+
+def variants(value):
+    """The forms a known value takes in other encodings: itself, URL-encoded, JSON-escaped, HTML-escaped, base64."""
+    b64 = base64.b64encode(value.encode()).decode()
+    forms = {value, urllib.parse.quote(value, safe=""), urllib.parse.quote_plus(value), json.dumps(value)[1:-1],
+             json.dumps(value, ensure_ascii=False)[1:-1], html.escape(value), html.escape(value, quote=False), b64,
+             b64.rstrip("=")}
+    return {f for f in forms if len(f) >= 6}
+
+
+@functools.lru_cache(maxsize=4)
+def known_forms(known):
+    """Every form of the known values (a tuple), longest first so a form that holds another is replaced whole."""
+    return sorted(set().union(*(variants(v) for v in known)), key=len, reverse=True) if known else []
+
+
+def split_known(text, known):
+    """(start, end) of each known value of 8 or more characters broken by whitespace or markup."""
+    known = [v for v in known if len(v) >= 8]
+    flat = _GAP.sub("", text) if known else ""
+    known = [v for v in known if v in flat]
+    if not known:   # most outputs: no position map to build
+        return []
+    keep, at = [], 0
+    for m in _GAP.finditer(text):
+        keep += range(at, m.start())
+        at = m.end()
+    keep += range(at, len(text))
+    out = []
+    for value in known:
+        at = flat.find(value)
+        while at >= 0:
+            out.append((keep[at], keep[at + len(value) - 1] + 1))
+            at = flat.find(value, at + 1)
+    return out
+
+
+def _replace(text, spans, kinds, values):
+    """text with each (kind, start, end) replaced, overlaps merged into the first; kinds and values get each one."""
+    merged = []
+    for kind, start, end in sorted(spans, key=lambda s: (s[1], -s[2])):
+        if merged and start < merged[-1][2]:
+            merged[-1] = (merged[-1][0], merged[-1][1], max(end, merged[-1][2]))
+        else:
+            merged.append((kind, start, end))
+    for kind, start, end in reversed(merged):
+        kinds.append(kind)
+        values.append(text[start:end])
+        text = text[:start] + f"[REDACTED:{kind}]" + text[end:]
+    return text
+
+
+def redact_output(text, known, patterns, command="", values=None):
+    """redact() for what a tool printed, with patterns holding OUTPUT_PATTERNS too: known values also URL-encoded,
+    JSON-escaped, HTML-escaped, base64 or split by whitespace or markup; the lines a command that prints a secret
+    prints bare; e-mail addresses outside test domains and international phone numbers."""
+    kinds, values = [], [] if values is None else values
+    known = tuple(known)
+    found = [o for form in known_forms(known) for o in _occurrences(text, form)] + split_known(text, known)
+    text = _replace(text, [("known-secret", a, b) for a, b in found], kinds, values)
+    text, more = redact(text, [], patterns, values)
+    kinds += more
+    text = _replace(text, [("printed-secret", a, b) for a, b in bare_values(command, text)], kinds, values)
+    return _replace(text, personal_data(text), kinds, values), kinds
+
+
+def _occurrences(text, value):
+    out, at = [], text.find(value)
+    while at >= 0:
+        out.append((at, at + len(value)))
+        at = text.find(value, at + 1)
+    return out
+
+
+def learnable(value):
+    """A redacted value worth remembering for the rest of a session: 6 or more characters, not all digits, not one
+    lowercase word, not a path, holding no redaction mark."""
+    v = value.strip()
+    return (len(v) >= 6 and not v.isdigit() and not (v.isalpha() and v.islower()) and not re.match(r"^[\\/~]", v)
+            and "[REDACTED:" not in v)
 
 
 # What text keeps when it goes to a model off this machine: who and where are replaced, the wording that makes

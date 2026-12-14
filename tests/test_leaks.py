@@ -1,8 +1,10 @@
 """Fake tokens are assembled at runtime so secret scanners never see a literal one here."""
+import base64
 import json
 import os
 import sys
 import unittest
+import urllib.parse
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "scripts"))
 import leaks  # noqa: E402
@@ -294,7 +296,9 @@ class SecretNameTests(unittest.TestCase):
         self.assertEqual(found, [("password", PW)])
 
 
-TABLE = f"| User | Password | Organisation |\n|---|---|---|\n| admin-se | {PW} | Org A |"
+# A table cell password: not shaped like an identifier (words joined by - _ . / :), which a table cell may hold
+CELL = "Dum" + "my-Pw-" + "4821!"
+TABLE = f"| User | Password | Organisation |\n|---|---|---|\n| admin-se | {CELL} | Org A |"
 
 
 class PipeTableTests(unittest.TestCase):
@@ -306,7 +310,7 @@ class PipeTableTests(unittest.TestCase):
         # Act
         cleaned, kinds = leaks.redact(text, [])
         # Assert
-        self.assertEqual((cleaned, kinds), (TABLE.replace(PW, "[REDACTED:password]"), ["password"]))
+        self.assertEqual((cleaned, kinds), (TABLE.replace(CELL, "[REDACTED:password]"), ["password"]))
 
     def test_table_in_one_line_json_string_is_redacted(self):
         # Arrange
@@ -314,7 +318,7 @@ class PipeTableTests(unittest.TestCase):
         # Act
         cleaned, _ = leaks.redact(text, [])
         # Assert
-        self.assertEqual(cleaned, text.replace(PW, "[REDACTED:password]"))
+        self.assertEqual(cleaned, text.replace(CELL, "[REDACTED:password]"))
 
     def test_bold_cell_with_markdown_escapes_is_redacted_inside_its_stars(self):
         # Arrange
@@ -328,7 +332,7 @@ class PipeTableTests(unittest.TestCase):
     def test_secret_columns_first_and_third_are_redacted(self):
         # Arrange
         text = (f"| Pwd | User | API key |\n| :-- | --- | --- |\n"
-                f"| {PW} | admin-se | {PW}-key |\n| {PW}2 | admin-se | {PW}-key2 |")
+                f"| {CELL} | admin-se | {CELL}-key |\n| {CELL}2 | admin-se | {CELL}-key2 |")
         # Act
         cleaned, _ = leaks.redact(text, [])
         # Assert
@@ -336,7 +340,7 @@ class PipeTableTests(unittest.TestCase):
 
     def test_confluence_wiki_table_is_redacted(self):
         # Arrange
-        text = f"||User||Password||\n|admin-se|{PW}|"
+        text = f"||User||Password||\n|admin-se|{CELL}|"
         # Act
         cleaned, _ = leaks.redact(text, [])
         # Assert
@@ -344,7 +348,7 @@ class PipeTableTests(unittest.TestCase):
 
     def test_two_cell_password_row_is_redacted(self):
         # Arrange
-        text = f"| Name | Value |\n|---|---|\n| Login | admin-se |\n| **Password** | {PW} |"
+        text = f"| Name | Value |\n|---|---|\n| Login | admin-se |\n| **Password** | {CELL} |"
         # Act
         cleaned, _ = leaks.redact(text, [])
         # Assert
@@ -374,13 +378,129 @@ class PipeTableTests(unittest.TestCase):
         # Assert
         self.assertEqual(kinds, [])
 
+    def test_identifier_cells_under_secret_header_are_kept(self):
+        # Arrange: a test-case ID under a Token column, secret and setting names under Secret and Password columns
+        text = ("| Test case | Token | Secret | Password setting |\n|---|---|---|---|\n"
+                "| login | TC_412_noToken_v2 | prod/db-main | Smtp.Password.Dev |\n"
+                "| sso | TC_413 | AppSecretName | SmtpPassword2 |")
+        # Act
+        _, kinds = leaks.redact(text, [])
+        # Assert
+        self.assertEqual(kinds, [])
+
     def test_transcript_scrub_finds_table_secret(self):
         # Arrange
         text = TABLE
         # Act
         found = transcript.secrets(text, [], leaks.DEFAULT)
         # Assert
-        self.assertEqual(found, [("password", PW)])
+        self.assertEqual(found, [("password", CELL)])
+
+
+FAKE = "Fa" + "ke-9x!Qw" + "z7"
+BCRYPT = "$2b$12$" + "R9h/cIPz0gi.URNNX3kh2O" + "PST9/PgBkqquzi.Ss7KIUgO2t0jWMUW"
+OUTPUT = leaks.compile_patterns(leaks.OUTPUT_PATTERNS)
+
+
+class OutputRuleTests(unittest.TestCase):
+    """What a tool printed gets the rules that read output only."""
+
+    def test_password_hash_is_redacted(self):
+        # Arrange
+        text = f"admin:{BCRYPT}:19000:0:99999:7:::"
+        # Act
+        cleaned, kinds = leaks.redact_output(text, [], OUTPUT)
+        # Assert
+        self.assertEqual((cleaned, kinds), ("admin:[REDACTED:password-hash]:19000:0:99999:7:::", ["password-hash"]))
+
+    def test_value_beside_json_name_that_names_secret_is_redacted(self):
+        # Arrange
+        text = json.dumps([{"name": "DB_PASSWORD", "sensitive": False, "insecure_value": FAKE}])
+        # Act
+        cleaned, _ = leaks.redact_output(text, [], OUTPUT)
+        # Assert
+        self.assertEqual(cleaned, text.replace(FAKE, "[REDACTED:password]"))
+
+    def test_reference_beside_json_name_is_kept(self):
+        # Arrange
+        text = json.dumps([{"name": "DB_PASSWORD_ARN", "value": "arn:aws:ssm:eu-west-1:1:parameter/db"},
+                           {"key": "API_TOKEN_TTL", "value": "3600s-max"}])
+        # Act
+        _, kinds = leaks.redact_output(text, [], OUTPUT)
+        # Assert
+        self.assertEqual(kinds, [])
+
+    def test_email_outside_test_domains_and_international_phone_are_redacted(self):
+        # Arrange
+        text = ("jane.doe@" + "mail.invalid, bot@example.com, 1+bot@users.noreply.github.com, "
+                "first.last@corp.invalid, call +44 7700 900123")
+        # Act
+        cleaned, _ = leaks.redact_output(text, [], OUTPUT)
+        # Assert
+        self.assertEqual(cleaned, "[REDACTED:email], bot@example.com, 1+bot@users.noreply.github.com, "
+                                  "first.last@corp.invalid, call [REDACTED:phone]")
+
+    def test_line_printed_by_secret_variable_read_is_redacted(self):
+        # Arrange
+        text = f"{FAKE}\n"
+        # Act
+        cleaned, kinds = leaks.redact_output(text, [], OUTPUT, command="printenv DEPLOY_API_TOKEN")
+        # Assert
+        self.assertEqual((cleaned, kinds), ("[REDACTED:printed-secret]\n", ["printed-secret"]))
+
+    def test_line_printed_by_other_variable_read_is_kept(self):
+        # Arrange
+        text = f"{FAKE}\n"
+        # Act
+        _, kinds = leaks.redact_output(text, [], OUTPUT, command="echo $SECRET_ID $BUILD_NUMBER")
+        # Assert
+        self.assertEqual(kinds, [])
+
+    def test_known_value_url_encoded_json_escaped_and_base64_is_redacted(self):
+        # Arrange
+        encoded = [urllib.parse.quote(FAKE, safe=""), json.dumps(FAKE + '"x')[1:-1],
+                   base64.b64encode(FAKE.encode()).decode()]
+        text = " | ".join(encoded)
+        # Act
+        cleaned, kinds = leaks.redact_output(text, [FAKE, FAKE + '"x'], OUTPUT)
+        # Assert
+        self.assertEqual((cleaned, kinds), (" | ".join(["[REDACTED:known-secret]"] * 3), ["known-secret"] * 3))
+
+    def test_known_value_split_by_markup_or_line_wrap_is_redacted(self):
+        # Arrange
+        text = f"pass: **{FAKE[:5]}**<wbr>{FAKE[5:]} and\n{FAKE[:4]}\n  {FAKE[4:]}"
+        # Act
+        cleaned, kinds = leaks.redact_output(text, [FAKE], OUTPUT)
+        # Assert
+        self.assertEqual((cleaned, kinds), ("pass: **[REDACTED:known-secret] and\n[REDACTED:known-secret]",
+                                            ["known-secret"] * 2))
+
+    def test_every_value_redacted_is_handed_back(self):
+        # Arrange
+        values = []
+        text = f"DB_PASSWORD={FAKE}\n{BCRYPT}\njane.doe@" + "mail.invalid"
+        # Act
+        leaks.redact_output(text, [], OUTPUT, values=values)
+        # Assert
+        self.assertEqual(sorted(values), sorted([FAKE, BCRYPT, "jane.doe@" + "mail.invalid"]))
+
+    def test_short_numeric_lowercase_path_and_marked_values_are_not_learnable(self):
+        # Arrange
+        values = ["Ab3!x", "123456789", "password", "/srv/app/key", "x[REDACTED:password]", FAKE]
+        # Act
+        learnable = [v for v in values if leaks.learnable(v)]
+        # Assert
+        self.assertEqual(learnable, [FAKE])
+
+    def test_transcript_scrub_finds_output_rules_and_encoded_known_value(self):
+        # Arrange
+        b64 = base64.b64encode(FAKE.encode()).decode()
+        text = f"{BCRYPT} jane.doe@" + f"mail.invalid {b64}"
+        # Act
+        found = transcript.secrets(text, [FAKE], OUTPUT)
+        # Assert
+        self.assertEqual(sorted(found), sorted([("known-secret", b64), ("password-hash", BCRYPT),
+                                                ("email", "jane.doe@" + "mail.invalid")]))
 
 
 if __name__ == "__main__":

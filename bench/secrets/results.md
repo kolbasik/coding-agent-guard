@@ -1,7 +1,8 @@
 # Secret-leak benchmark: results
 
-Measured on an M5 Pro, 24 GB, macOS, from 2026-12-11 to 2026-12-14. Nothing here is wired into the hooks: every
-arm past the rules already shipped is a prototype inside `harness.py`.
+Measured on an M5 Pro, 24 GB, macOS, from 2026-12-11 to 2026-12-14. Every arm past the rules already shipped was a
+prototype inside `harness.py`; the arms that passed are now wired into the hooks, and [Real hooks](#real-hooks) scores
+the hooks themselves against those prototypes.
 
 ## The question
 
@@ -311,6 +312,92 @@ arms the verdict names.
 | token-shape | 36/39 | 36/39 | 36/39 | 36/39 | 39/39 | 37/39 | 37/39 |
 | wiki | 0/248 | 93/248 | 81/248 | 81/248 | 247/248 | 204/248 | 107/248 |
 
+## Real hooks
+
+On 2026-12-14 1b replaced arm 1 in `scripts/leaks.py`, and arms 2, 3, 5a and 6 to 10 went into the output hook
+(`scripts/guard.py`, `on_output`) and the transcript scrub; arm 4 stayed out. `harness.py real` then ran the hook's
+own handler on every case in session order: a Bash output per case (with its command where it has one), a
+`curl -o` call that saves each fetch file, and a Read of each Read case, an outside-written one listed first as its
+saving call lists it. Each arm ran by itself on top of 1b, the rest patched off, then all together. Learned values
+went to a throwaway keychain through `/usr/bin/security`, as on a Mac in use. Injection checks were off, as the user
+runs them; known values from the environment and keychain were left out, as before. Time is each output's fastest of
+3 passes, each pass from fresh state, against the hook with the table rule and every arm off (arm 0's rules); run on
+2026-12-14 from 10:55 to 10:57, load average 2 to 6.
+
+| Arm | Target | Target recall, real / prototype | Secrets, real / prototype | Negatives redacted, real / prototype | Added p95 ms, real / prototype | Real p95 at 10 KB and over | Bar |
+|---|---|---|---|---|---|---|---|
+| 0 base (table rule and every arm off) | leak | 9/344 / 9/344 | 173 / 173 | 14 / 14 | 0.00 / 0.00 | 0.0 | - |
+| 1b | leak | 104/344 / 104/344 | 268 / 268 | 14 / 14 | 0.03 / 0.03 | 0.7 | passes |
+| 1b+2 learn | leak | 124/344 / 124/344 | 288 / 288 | 14 / 14 | 25.67 / 0.03 | 27.7 | passes |
+| 1b+3 files | leak | 130/344 / 130/344 | 294 / 294 | 14 / 14 | 0.08 / 0.03 | 0.1 | passes |
+| 1b+2+3 learn+files | leak | 150/344 / 150/344 | 314 / 314 | 14 / 14 | 26.37 / 0.03 | 27.3 | passes |
+| 1b+5a read outside-written | read | 7/36 / 7/36 | 275 / 275 | 14 / 14 | 0.03 / 0.04 | 0.8 | passes |
+| 1b+6 learn+encodings | encoding | 42/42 / 42/42 | 315 / 315 | 14 / 14 | 26.64 / 0.03 | 31.6 | passes |
+| 1b+7 personal data | pii | 38/50 / 38/50 | 268 / 268 | 14 / 14 | 0.05 / 0.04 | 3.1 | passes |
+| 1b+8 password hashes | hash | 21/21 / 21/21 | 289 / 289 | 14 / 14 | 0.05 / 0.04 | 4.9 | passes |
+| 1b+9 json name/value | name-value | 15/15 / 15/15 | 288 / 288 | 14 / 14 | 0.04 / 0.03 | 1.0 | passes |
+| 1b+10 bare values | bare-value | 24/24 / 24/24 | 292 / 292 | 14 / 14 | 0.04 / 0.03 | 0.6 | passes |
+| 1b+all but 5a | leak | 159/344 / 159/344 | 412 / 412 | 14 / 14 | 27.74 / 0.06 | 38.5 | passes |
+| 1b+all | leak | 159/344 / 159/344 | 419 / 419 | 14 / 14 | 26.59 / 0.07 | 38.1 | passes |
+
+- **Recall and false redactions match the prototypes on every arm**: the same secrets, the same personal data and
+  the same 14 negatives (arm 0's own Terraform marker). The prototypes' numbers here come from a fresh `score` run
+  with `--rules-ref bb991a2`, which reproduces the committed table for arms 0, 1, 1b and 1b+cheap exactly.
+- **5a passes on top of 1b and every other arm**: Read 0 to 7 of 36, no negative added, so it is in. Its real cost
+  is a Python start for each Read of a file an outside command of the session saved (about 100 ms through the
+  launcher), which the in-process run above leaves out: 17 of 20,000 real outputs in the replay below.
+- **The added time is the keychain.** A session that has learned a value reads its list on each later output (one
+  `security` call, 12 to 15 ms) and writes it when an output adds a value (20 to 23 ms); the prototypes kept the
+  list in memory. That puts the learning arms' p95 at 26 to 28 ms, under the 100 ms bar.
+
+### The learned list in the keychain
+
+`harness.py learned`, on 2026-12-14 at 11:08, throwaway keychain, fake values, fastest of 9 reads and 5 writes. The
+list is one generic password per session (service `coding-agent-guard learned values`, the session as account),
+written through `security -i` so no value sits in a command line. A `security -i` line holds 4,096 characters and
+the value goes as hex, so the list is capped at 1,800 bytes of JSON, about 100 values, oldest dropped first; its
+cost stays flat up to the cap. The known-values path (`credential_manager_filters`: a dump of the keychain, then a
+read per item) grows with every item: one item per learned value would cost every output 100 ms at 38 values and
+228 ms at 100.
+
+| Values offered | Kept | Bytes | Read ms | Write ms |
+|---|---|---|---|---|
+| 1 | 1 | 14 | 13.3 | 22.5 |
+| 10 | 10 | 159 | 12.9 | 21.1 |
+| 50 | 50 | 857 | 13.6 | 23.1 |
+| 100 | 100 | 1760 | 12.8 | 22.4 |
+| 300 | 100 | 1797 | 14.2 | 21.2 |
+
+| Items, one per value, read as known values are | Read ms |
+|---|---|
+| 10 | 41.3 |
+| 38 | 100.0 |
+| 100 | 227.7 |
+
+With the list full, the output rules take 0.56 ms at 1 KB, 5.0 ms at 10 KB and 52 ms at 100 KB of pipe-heavy filler,
+against 0.43, 4.1 and 43 ms with no learned value.
+
+### Replay of real tool outputs
+
+`harness.py replay`, on 2026-12-14 from 11:00 to 11:04: the 20,000 newest tool outputs the output hooks take (18,332
+Bash, 1,586 Read, 53 MCP, 29 web) from the 640 transcripts the workspace's sessions wrote in the 7 days before, each
+run through the hook in this process with the old rules (arm 0) and the new (every arm), fastest of 3, learned
+values in memory, never the keychain. Counts and shapes only.
+
+- **Time:** the rules' own p50 / p95 / p99 went from 0.55 / 2.83 / 5.35 ms to 0.65 / 4.28 / 11.33 ms. With the
+  keychain added at its measured cost (12 ms a read, 20 ms a write), the added time is 12.1 ms at p50, 12.9 ms at
+  p95 and 32.0 ms at p99: 15,422 of the 20,000 outputs came in a session that had learned a value and so read the
+  list, and 152 wrote it.
+- **What the new rules redact in real output:** e-mail addresses in 245 outputs (640 person-like addresses, 68 bot
+  ones, 2 `git@host`), values learned earlier in 359 (mostly e-mail addresses, then passwords, then bare values),
+  phone numbers in 27, bare values in 13, password hashes in 2, a table cell under 1b in 2 (arm 1: 4), and 1 Read
+  of a saved file of the 17 seen.
+- **Shapes that look like false redactions**, counted on the same outputs: of 14 phone matches in shell output, 4
+  follow a clock time (a git timezone offset such as `+0100` before a hash that starts with digits) and 8 another
+  number or date; of 55 bare-value lines, 13 come from a command that uses a secret-named variable without printing
+  it (`curl -H "Authorization: Bearer $TOKEN" … | jq`). The corpus has neither shape, so the bar did not see them;
+  learning then carries such a value through the session (140 later hits came from values first redacted as bare).
+
 ## What this does not measure
 
 - **Real traffic.** Every case is generated, so the rates describe this corpus: its mix of sources and its
@@ -327,8 +414,10 @@ arms the verdict names.
 - **Model recall on the largest outputs at full speed.** The 60 s budget cuts what a model reads of a 50 KB or
   200 KB output, so its recall on those 12 outputs depends on how fast it ran; gemma's and the 9B model's ran
   at low charge.
-- **The hook end to end.** Latency is the detector's own time in this process; the hook's start and I/O are the
-  same for every arm except Read (arm 5), where the Python start is added.
+- **The hook end to end.** Latency is the hook handler's own time in this process; Python's start and the launcher
+  are the same for every arm except Read (arm 5), where the Python start is added. Whether Claude Code shows Claude
+  a Read output the hook replaced was not tried in a real session: its hooks page says `updatedToolOutput` works for
+  built-in tools and says nothing of Read.
 
 ## Rerun
 
@@ -342,6 +431,12 @@ python bench/secrets/harness.py score --corpus .cache/bench/secrets/corpus.jsonl
     --llm <model> --llm-dir .cache/bench/secrets/llm --gate-share external=0.176 --out bench/secrets/results.json
 python bench/secrets/harness.py report --results bench/secrets/results.json
 python bench/secrets/harness.py lookup --out bench/secrets/lookup.json
+python bench/secrets/harness.py score --corpus .cache/bench/secrets/corpus.jsonl --base-ref 'bb991a2^' \
+    --rules-ref bb991a2 --out .cache/bench/secrets/score-real-arms.json
+python bench/secrets/harness.py real --corpus .cache/bench/secrets/corpus.jsonl --work <scratch folder> \
+    --prototype .cache/bench/secrets/score-real-arms.json --out bench/secrets/real.json
+python bench/secrets/harness.py learned --work <scratch folder> --out bench/secrets/learned.json
+python bench/secrets/harness.py replay ~/.claude/projects/<workspace> --days 7 --out bench/secrets/replay.json
 ```
 
 `results.json` holds every arm's numbers, recall per source and shape, the negatives each arm redacts and the

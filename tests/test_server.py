@@ -14,7 +14,10 @@ from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "scripts"))
 import guard  # noqa: E402
+import isolated_store  # noqa: E402
 import server  # noqa: E402
+
+setUpModule, tearDownModule = isolated_store.isolate, isolated_store.restore   # no test reaches the keychain
 
 
 class FakeModel:

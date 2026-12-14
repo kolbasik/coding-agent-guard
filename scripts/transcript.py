@@ -64,8 +64,11 @@ def _strings(value, depth=1, signed=False):
 
 
 def secrets(text, known, patterns):
-    """(kind, value) for each secret in text, by the rules leaks.redact applies."""
-    found = [("known-secret", v) for v in known if v in text]
+    """(kind, value) for each secret in text, by the rules leaks.redact_output applies, but for values printed bare,
+    which need the command that printed them."""
+    known = tuple(known)
+    found = [("known-secret", form) for form in leaks.known_forms(known) if form in text]
+    found += [("known-secret", text[start:end]) for start, end in leaks.split_known(text, known)]
     for kind, rx in patterns:
         for m in rx.finditer(text):
             if "v" not in rx.groupindex:
@@ -74,6 +77,7 @@ def secrets(text, known, patterns):
                 found.append((kind, m.group("v")))
     found += [("password", text[start:end]) for start, end in leaks.table_secrets(text)]
     found += [("fi-personal-id", m.group(0)) for m in leaks.HETU.finditer(text) if leaks._hetu_valid(m)]
+    found += [(kind, text[start:end]) for kind, start, end in leaks.personal_data(text)]
     return found
 
 

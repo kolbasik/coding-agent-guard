@@ -11,7 +11,7 @@ redacting it (see [Antigravity](#antigravity)).
 | After a shell, Grep, web or MCP tool runs, or code in Claude Code's [Code Mode](#code-mode) | Secrets and personal IDs | Redacted before Claude sees the output |
 | | Invisible Unicode (zero-width, bidi, tag characters) | Removed |
 | | Instruction-like text in output from outside | A note tells Claude it is data |
-| After a Read, Grep or shell read of a file from outside: Downloads, temp folders, mail (see `external_files`) | Instruction-like text | A note tells Claude it is data; what Read showed is left as it was |
+| After a Read, Grep or shell read of a file from outside: Downloads, temp folders, mail (see `external_files`) | Instruction-like text | A note tells Claude it is data; what Read showed is left as it was, unless an outside command of the session saved the file, when its secrets are redacted |
 | Before a call that leaves the machine | Secrets and personal IDs in the call, the files it uploads, what a git commit takes in, the commits of a push (see [Git commits and pushes](#git-commits-and-pushes)) | Blocked, with the kind named and the value never repeated |
 | | Instruction-like text and your warn rules in text a person will read | A note, or a block for a rule with `"block": true` |
 | | Your ask rules on a shell command line | The user is asked before it runs, or for a rule with `"block": true` the call is denied with the rule's message |
@@ -38,11 +38,24 @@ It never checks your own prompts.
 - **Secret tables:** in a Markdown or Confluence pipe table, also one inside a
   JSON string, each one-word cell of a column whose header names a secret by
   those words, down to the table's end, and the value of a two-cell
-  `| Password | value |` row; `**bold**` and `` `code` `` are looked inside.
+  `| Password | value |` row; `**bold**` and `` `code` `` are looked inside. A
+  cell shaped like an identifier (`TC_412_noToken_v2`, `prod/db-main`,
+  `SmtpPassword2`) is left alone, and so is a passphrase such as `river-stone-42`.
 - **Known values:** any environment variable whose name contains token, secret,
   password, api key, private key or credential, plus Windows Credential Manager
   entries or macOS keychain generic passwords you list. These match exactly, whatever their shape.
 - **Personal IDs:** Finnish henkilötunnus, check character verified.
+
+In tool output only, never in what a call sends:
+
+- **Password hashes:** bcrypt, crypt (MD5, SHA, yescrypt, Apache), Argon2, Apache Shiro, Django and ASP.NET Core Identity.
+- **JSON name/value pairs:** the value beside a `"name"` or `"key"` that names a secret, `{"name": "DB_PASSWORD", "insecure_value": "…"}`.
+- **Values printed bare:** each one-word line a command prints when it reads a secret-named variable (`printenv API_TOKEN`) or a secret store (`aws ssm get-parameter --with-decryption`, `security find-generic-password -w`, `op read`).
+- **Personal data:** e-mail addresses outside test domains (`example.com`, `.test`, GitHub's noreply) and international phone numbers (`+44 7700 900123`).
+- **Known values in other forms:** URL-encoded, JSON-escaped, HTML-escaped, base64, or split by whitespace or markup (`<wbr>`, `**`, a wrapped line).
+- **Learned values:** a value redacted once is redacted in the rest of the session's output wherever it turns up (`3:**value**;`); on macOS only, kept in the keychain, about 100 per session, oldest dropped, deleted when the session ends.
+- **Saved pages:** a file an outside command saves without printing it (`curl -o page.json`, `gh api … > page.json`) is read, and its values are learned the same way, for that call and the rest of the session.
+- **Read of a saved page:** what Read shows of a file an outside command of the session saved is redacted (Claude Code only); any other file is shown as it is.
 - **Credential files:** `.env` and `.env.*` (not `.env.example`, `.sample`,
   `.template` or `.dist`), `~/.aws/credentials` and the AWS SSO and CLI caches,
   the GitHub CLI's `hosts.yml`, `~/.git-credentials`, `.netrc`, `*.pem`,
@@ -675,7 +688,8 @@ At the end of every turn (`Stop`, or `StopFailure` when the turn ends in an
 API error), every subagent (`SubagentStop`, on its own transcript) and the
 session (`SessionEnd`), the guard reads the rows written since its last check
 and runs the same checks as on tool output on every string in them, including
-strings that hold JSON such as a hook's stdout. Each secret found is
+strings that hold JSON such as a hook's stdout, and the session's learned
+values with them; values printed bare are found through those. Each secret found is
 overwritten in place with `*` of the same byte length:
 
 - the file is never renamed, truncated or reordered, and a row is written back
@@ -740,7 +754,7 @@ check the masked transcripts, then delete it. A dry run over 1,424 transcripts
   local files or folders, plus body files. Not the tool's description field,
   and not a commit's code, so a rule never trips on an upload path or a diff.
 - **Read is not redacted**, so Claude can still get a file's exact bytes to
-  edit it. Credential files are refused instead, before they are opened, and
+  edit it, except a file an outside command of the session saved. Credential files are refused instead, before they are opened, and
   so is Grep when its path or glob names one. Grep's output is redacted like a
   command's, since edits take Read's bytes; a Grep over a whole folder is not
   refused, but what it prints is redacted. What Read shows of an
@@ -757,9 +771,10 @@ check the masked transcripts, then delete it. A dry run over 1,424 transcripts
   After a Read, the launcher answers the same way when the file cannot be
   outside text: no word of a built-in `external_files` folder in its path, no
   settings file setting `external_files`, and no file saved by an outside
-  command in this session. It answers every Read when the settings in force,
-  the project's over the user's, set `injection_checks` to `false`, since
-  nothing in what Read shows is then checked: median of 30 such Reads
+  command in this session. It answers every Read but one of a file an outside
+  command of this session saved when the settings in force, the project's over
+  the user's, set `injection_checks` to `false`, since nothing else in what
+  Read shows is then checked: median of 30 such Reads
   (2026-11-24) 12 ms, against 117 ms through Python. A Read of outside text
   costs what any outside output does, including the judge's seconds when a model finds it
   suspect.

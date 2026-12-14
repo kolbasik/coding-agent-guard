@@ -6,6 +6,9 @@
   python bench/secrets/harness.py passrate --glob GLOB | --list FILE
   python bench/secrets/harness.py sample --corpus FILE --out FILE [--n 120]
   python bench/secrets/harness.py lookup [--out FILE]
+  python bench/secrets/harness.py real --corpus FILE --work DIR --out FILE [--prototype FILE] [--passes 3]
+  python bench/secrets/harness.py learned --work DIR [--out FILE]
+  python bench/secrets/harness.py replay --out FILE TRANSCRIPT_OR_FOLDER ...
 
 llm    runs one local model (an OpenAI-compatible server such as llama-server) over every case and saves, per
        case, the values it returned and the time it took, to DIR/NAME.jsonl. Scoring reuses that file.
@@ -22,6 +25,12 @@ score  runs every arm over the corpus and writes per-arm, per-source and per-sha
          9  JSON name/value: a value beside a "name" or "key" that names a secret
          10 bare values: a value printed alone by a command that reads a secret-named variable or a secret store
 report prints a score file as Markdown tables.
+real   runs the real PostToolUse hook (scripts/guard.py) over the corpus instead of the prototypes: each arm on top of
+       1b by itself, then all of them, learned values in a throwaway keychain under DIR; scored as score does.
+learned times the hook's learned-value list in a throwaway keychain under DIR as it grows to its cap, and the
+       output rules with that many values at each output size.
+replay runs the hook's output rules over the tool outputs of real transcripts, old rules against new, in this
+       process: time per output and how many outputs each new rule would redact, counts and shapes only.
 passrate counts the real files each prefilter passes (counts only).
 lookup times the exact-match lookup of a learned-value list as the list grows.
 
@@ -474,7 +483,7 @@ IDENTIFIER = re.compile(r"[A-Za-z][A-Za-z0-9]*(?:[_./:-][A-Za-z0-9]+)+|(?:[A-Z][
 def score(args):
     cases = [json.loads(l) for l in open(args.corpus, encoding="utf-8")]
     by_id = {c["id"]: c for c in cases}
-    rules = {"base": Rules(load_leaks(args.base_ref)), "rules": Rules(load_leaks(None))}
+    rules = {"base": Rules(load_leaks(args.base_ref)), "rules": Rules(load_leaks(args.rules_ref))}
     rules_spans, rules_ms = {}, {}
     for name, r in rules.items():
         rules_spans[name], rules_ms[name] = {}, {}
@@ -523,6 +532,8 @@ def score(args):
     arms["0+cheap (2,3,5a,6-10)"] = {"rules": "base", "leaks": leaks, **cheap}
     arms["1+cheap (2,3,5a,6-10)"] = {"rules": "rules", "leaks": leaks, **cheap}
     arms["1b+cheap (2,3,5a,6-10)"] = {"rules": "rules-id", "leaks": leaks, **cheap}
+    # each arm on top of 1b by itself, as the real hook is measured (the real command)
+    arms.update({f"1b+{k}": {"rules": "rules-id", "leaks": leaks, **v} for k, v in REAL_ARMS.items()})
     for name in llm:
         arms[f"4 llm alone:{name}"] = {"llm": name}
         arms[f"0+llm:{name}"] = {"rules": "base", "llm": name}
@@ -546,6 +557,7 @@ def score(args):
         out["arms"][f"4 llm alone:{name}"]["errors"] = sum(1 for v in llm[name].values() if v.get("error"))
     out["bar"] = {name: verdict(out["arms"]["0 base"], out["arms"][name], arm.get("target", "leak"))
                   for name, arm in arms.items() if name != "0 base"}
+    out["bar"]["5a on 1b+all but 5a"] = verdict(out["arms"]["1b+all but 5a"], out["arms"]["1b+all"], "read")
     # Real traffic is mostly benign: if a gate sends a share g of outputs to the model, the p95 of all outputs is
     # the model's time on benign outputs at quantile 1 - 0.05/g (nothing waits for the model when g <= 5%).
     out["projection"] = {}
@@ -714,6 +726,421 @@ def sample(args):
     print(f"{len(picked)} cases -> {args.out}")
 
 
+# --- the real hook (scripts/guard.py), arm by arm ----------------------------------------------------------------------
+# The arms the real hook is measured with, each on top of 1b, in the prototypes' terms: score runs them as prototypes,
+# real switches the same parts of scripts/guard.py on and off.
+_EVERY = {"learn": True, "files": True, "encodings": True, "pii": True, "hashes": True, "name_value": True, "bare": True}
+REAL_ARMS = {
+    "2 learn": {"learn": True}, "3 files": {"files": True}, "2+3 learn+files": {"learn": True, "files": True},
+    "5a read outside-written": {"read": "outside-writes", "target": "read"},
+    "6 learn+encodings": {"learn": True, "encodings": True, "target": "encoding"},
+    "7 personal data": {"pii": True, "target": "pii"}, "8 password hashes": {"hashes": True, "target": "hash"},
+    "9 json name/value": {"name_value": True, "target": "name-value"},
+    "10 bare values": {"bare": True, "target": "bare-value"},
+    "all but 5a": dict(_EVERY), "all": {**_EVERY, "read": "outside-writes"},
+}
+REAL_BASE = "0 base (table rule and every arm off)"
+
+
+def _hook():
+    """scripts/guard.py and the modules it uses, imported as the hook imports them."""
+    sys.path.insert(0, os.path.join(ROOT, "scripts"))
+    import guard
+    import keychain
+    import leaks
+    return guard, keychain, leaks
+
+
+def _switched(guard, leaks, arm, state, keychain_path, last_files):
+    """Patches that leave on only what arm names; arm None also turns the table-column rule off (arm 0)."""
+    from unittest import mock
+    on = arm or {}
+    learning = on.get("learn") or on.get("files")
+    real_files, real_remember = guard.written_file_values, guard.remember_values
+
+    def files(paths, rules):
+        last_files[:] = real_files(paths, rules)
+        return list(last_files)
+
+    def remember(session, learned, values, known):
+        if not on.get("learn"):   # +files alone learns from saved files only
+            values = [v for v in values if v in set(last_files)]
+        real_remember(session, learned, values, known)
+
+    patches = [mock.patch.object(guard, "LEARNED", os.path.join(state, "learned")),
+               mock.patch.object(guard, "OUTSIDE_WRITES", os.path.join(state, "outside-writes")),
+               mock.patch.object(guard, "LEARNED_KEYCHAIN", keychain_path),
+               mock.patch.object(guard, "written_file_values", files if on.get("files") else lambda p, r: []),
+               mock.patch.object(guard, "remember_values", remember if learning else lambda *a: None)]
+    if not learning:
+        patches.append(mock.patch.object(guard, "learned_values", lambda s: []))
+    if not on.get("read"):
+        patches.append(mock.patch.object(guard, "read_written_by_outside", lambda e: False))
+    if not on.get("encodings"):
+        patches += [mock.patch.object(leaks, "variants", lambda v: {v}),
+                    mock.patch.object(leaks, "split_known", lambda t, k: [])]
+    if not on.get("pii"):
+        patches.append(mock.patch.object(leaks, "personal_data", lambda t: []))
+    if not on.get("bare"):
+        patches.append(mock.patch.object(leaks, "bare_values", lambda c, t: []))
+    if arm is None:
+        patches.append(mock.patch.object(leaks, "table_secrets", lambda t: []))
+    return patches
+
+
+def run_real(guard, leaks, cases, paths, arm, keychain_path, work):
+    """One pass of the real PostToolUse hook over every session in order, from fresh state; per case (spans, ms)."""
+    import tempfile
+    on = arm or {}
+    output_patterns = leaks.compile_patterns([p for p in leaks.OUTPUT_PATTERNS
+                                              if on.get("hashes" if p[0] == "password-hash" else "name_value")])
+    cfg = guard.default_config()
+    cfg["injection_checks"] = False   # the user's setting; injection costs every arm the same
+    state, last_files, results = tempfile.mkdtemp(dir=work), [], {}
+    patches = _switched(guard, leaks, arm, state, keychain_path, last_files)
+    for patch in patches:
+        patch.start()
+    leaks.known_forms.cache_clear()
+    try:
+        for steps in sessions(cases):
+            for case in steps:
+                cid, text, session = case["id"], case["text"], case["session"]
+                bash = {"stdout": text, "stderr": "", "interrupted": False}
+                if case["file"]:   # what a fetch command saved without printing it
+                    event = {"tool_name": "Bash", "tool_response": {**bash, "stdout": ""},
+                             "tool_input": {"command": f"curl -s -o {paths[cid]} https://example.com/{cid}"}}
+                elif case.get("tool") == "Read":
+                    if case.get("outside_write"):
+                        guard.remember_writes(session, [paths[cid]])   # the earlier call that saved it
+                    lines = text.count("\n") + 1
+                    event = {"tool_name": "Read", "tool_input": {"file_path": paths[cid]},
+                             "tool_response": {"type": "text", "file": {"filePath": paths[cid], "content": text,
+                                                                        "numLines": lines, "startLine": 1,
+                                                                        "totalLines": lines}}}
+                else:
+                    event = {"tool_name": "Bash", "tool_input": {"command": case.get("command") or "true"},
+                             "tool_response": bash}
+                event.update(session_id=session, cwd=os.path.dirname(paths.get(cid) or work))
+                rules = guard.build_rules(cfg, [])
+                rules.output_patterns = output_patterns
+                last_files.clear()
+                t = time.perf_counter()
+                result = guard.on_output(event, rules)
+                ms = (time.perf_counter() - t) * 1000
+                updated = ((result or {}).get("hookSpecificOutput") or {}).get("updatedToolOutput")
+                shown = text if not updated else (updated["file"]["content"] if case.get("tool") == "Read"
+                                                  else updated["stdout"])
+                results[cid] = ([] if case["file"] else spans_from_redacted(text, shown), ms)
+    finally:
+        for patch in reversed(patches):
+            patch.stop()
+        leaks.known_forms.cache_clear()
+    return results
+
+
+def _throwaway_keychain(path):
+    import keychain
+    for args in (["create-keychain", "-p", "bench", path], ["unlock-keychain", "-p", "bench", path],
+                 ["set-keychain-settings", path]):   # the last: no lock while the run lasts
+        subprocess.run([keychain.SECURITY, *args], check=True, capture_output=True)
+
+
+def real(args):
+    """Score the real hook on the corpus: recall, negatives redacted and added time per arm, as score does for the
+    prototypes. Every value is the corpus's fake one, and stays in a throwaway folder and keychain under --work."""
+    import shutil
+    import tempfile
+    guard, keychain, leaks = _hook()
+    cases = [json.loads(l) for l in open(args.corpus, encoding="utf-8")]
+    work = tempfile.mkdtemp(prefix="guard-real-", dir=args.work)
+    keychain_path = os.path.join(work, "learned.keychain-db")
+    try:
+        _throwaway_keychain(keychain_path)
+        paths = {}
+        os.makedirs(os.path.join(work, "files"))
+        for c in cases:
+            if c["file"] or c.get("tool") == "Read":
+                paths[c["id"]] = os.path.join(work, "files", c["id"] + ".txt")
+                with open(paths[c["id"]], "w", encoding="utf-8") as f:
+                    f.write(c["text"])
+        arms = {REAL_BASE: None, "1b": {}, **{f"1b+{k}": v for k, v in REAL_ARMS.items()}}
+        runs = {}
+        for name, arm in arms.items():
+            passes = [run_real(guard, leaks, cases, paths, arm, keychain_path, work) for _ in range(args.passes)]
+            runs[name] = {cid: (passes[0][cid][0], min(p[cid][1] for p in passes)) for cid in passes[0]}
+            print(f"{name}: done", flush=True)
+    finally:
+        subprocess.run([keychain.SECURITY, "delete-keychain", keychain_path], capture_output=True)
+        shutil.rmtree(work, ignore_errors=True)
+    base_ms = {cid: ms for cid, (_, ms) in runs[REAL_BASE].items()}
+    out = {"corpus": len(cases), "passes": args.passes, "load_average": [round(x, 1) for x in os.getloadavg()],
+           "hook_ms_base": {q: round(pct(list(base_ms.values()), q / 100), 2) for q in (50, 95)}, "arms": {}}
+    for name, run in runs.items():
+        out["arms"][name] = summarise(cases, {cid: (spans, ms - base_ms[cid]) for cid, (spans, ms) in run.items()})
+    targets = {f"1b+{k}": v.get("target", "leak") for k, v in REAL_ARMS.items()}
+    out["bar"] = {name: verdict(out["arms"][REAL_BASE], out["arms"][name], targets.get(name, "leak"))
+                  for name in arms if name != REAL_BASE}
+    out["bar"]["5a on 1b+all but 5a"] = verdict(out["arms"]["1b+all but 5a"], out["arms"]["1b+all"], "read")
+    if args.prototype:
+        proto = json.load(open(args.prototype, encoding="utf-8"))
+        names = {REAL_BASE: "0 base", "1b": "1b table column, identifiers skipped"}
+        out["prototype"] = {name: proto["arms"].get(names.get(name, name)) for name in arms}
+        out["prototype_bar"] = proto.get("bar", {}).get("5a on 1b+all but 5a")
+    with open(args.out, "w", encoding="utf-8") as f:
+        json.dump(out, f, indent=1)
+    compare(out)
+
+
+def compare(out):
+    """Real against prototype, per arm: recall on the arm's target, secret recall, negatives redacted, added p95."""
+    targets = {f"1b+{k}": v.get("target", "leak") for k, v in REAL_ARMS.items()}
+
+    def cells(a, target):
+        if a is None:
+            return "-", "-", "-", "-"
+        r = a["recall"]
+        t = (f"{r[target]['caught']}/{r[target]['of']}" if target in r else a["sources"].get(target, "0/0"))
+        return t, f"{r['secret']['caught']}/{r['secret']['of']}", str(a["negatives"]["with_redaction"]), \
+            f"{a['added_ms']['all']['p95']:.2f}"
+    print("| Arm | Target | Target recall real / proto | Secrets real / proto | Negatives redacted real / proto "
+          "| Added p95 ms real / proto | Bar (real) |")
+    print("|---|---|---|---|---|---|---|")
+    for name, a in out["arms"].items():
+        target = targets.get(name, "leak")
+        real_c, proto_c = cells(a, target), cells((out.get("prototype") or {}).get(name), target)
+        bar = out["bar"].get(name)
+        print(f"| {name} | {target} | {real_c[0]} / {proto_c[0]} | {real_c[1]} / {proto_c[1]} | {real_c[2]} / "
+              f"{proto_c[2]} | {real_c[3]} / {proto_c[3]} | {'-' if bar is None else 'yes' if bar['passes'] else 'no'} |")
+    v = out["bar"]["5a on 1b+all but 5a"]
+    print(f"\n5a on top of 1b and every other arm: read {v['base_rate']:.0%} -> {v['rate']:.0%}, "
+          f"negatives added {v['fp_added']}, p95 {v['p95_ms']:.2f} ms, passes: {v['passes']}")
+
+
+def learned(args):
+    """Time the hook's learned-value list in a throwaway keychain as it grows to its cap (one read, one write), the
+    known-values path for comparison (one keychain item per value, as credential_manager_filters reads them), and the
+    output rules with that many learned values at each output size. Fake values only."""
+    import shutil
+    import tempfile
+    from unittest import mock
+    guard, keychain, leaks = _hook()
+    work = tempfile.mkdtemp(prefix="guard-learned-", dir=args.work)
+    path = os.path.join(work, "learned.keychain-db")
+    r = random.Random(1)
+    alphabet = string.ascii_letters + string.digits + "!#%&*?"
+    fake = ["".join(r.choice(alphabet) for _ in range(r.randint(8, 20))) for _ in range(300)]
+    out = {"load_average": [round(x, 1) for x in os.getloadavg()], "list": [], "per_item": [], "rules": []}
+    try:
+        _throwaway_keychain(path)
+        with mock.patch.object(guard, "LEARNED", os.path.join(work, "learned")), \
+                mock.patch.object(guard, "LEARNED_KEYCHAIN", path):
+            for n in (1, 10, 25, 50, 100, 200, 300):
+                guard.remember_values("bench", guard.learned_values("bench"), fake[:n], [])
+                kept = guard.learned_values("bench")
+                stored = json.dumps(kept)
+                _, write_ms = median_ms(lambda s: keychain.write_item(guard.LEARNED_SERVICE, "bench", s, path),
+                                        stored, 5, True)
+                _, read_ms = median_ms(lambda s: guard.learned_values(s), "bench", 9, True)
+                out["list"].append({"offered": n, "kept": len(kept), "bytes": len(stored), "read_ms": round(read_ms, 1),
+                                    "write_ms": round(write_ms, 1)})
+            for n in (10, 38, 100):   # one item per value under a filter, read as known values are today
+                existing = len(keychain.secret_values("bench-known/*", path))
+                for i in range(existing, n):
+                    keychain.write_item(f"bench-known/{i:03d}", "u", fake[i], path)
+                _, ms = median_ms(lambda f: keychain.secret_values(f, path), "bench-known/*", 5, True)
+                out["per_item"].append({"items": n, "read_ms": round(ms, 1)})
+        patterns = leaks.compile_patterns(leaks.OUTPUT_PATTERNS)
+        filler = "".join(r.choice(string.ascii_letters + " \n|*`<>") for _ in range(100_000))
+        for n in (0, 10, 50, 100):
+            for size in (1_000, 10_000, 100_000):
+                leaks.known_forms.cache_clear()
+                _, ms = median_ms(lambda t: leaks.redact_output(t, fake[:n], patterns, "printenv API_TOKEN"),
+                                  filler[:size], 5, True)
+                out["rules"].append({"values": n, "output": size, "ms": round(ms, 2)})
+    finally:
+        subprocess.run([keychain.SECURITY, "delete-keychain", path], capture_output=True)
+        shutil.rmtree(work, ignore_errors=True)
+    if args.out:
+        with open(args.out, "w", encoding="utf-8") as f:
+            json.dump(out, f, indent=1)
+    print("| Values offered | Kept | Bytes | Read ms | Write ms |\n|---|---|---|---|---|")
+    for row in out["list"]:
+        print(f"| {row['offered']} | {row['kept']} | {row['bytes']} | {row['read_ms']} | {row['write_ms']} |")
+    print("\n| Items, one per value | Read ms |\n|---|---|")
+    for row in out["per_item"]:
+        print(f"| {row['items']} | {row['read_ms']} |")
+    print("\n| Learned values | Output | Output rules ms |\n|---|---|---|")
+    for row in out["rules"]:
+        print(f"| {row['values']} | {row['output'] // 1000} KB | {row['ms']} |")
+
+
+def _transcript_calls(path):
+    """(event, size) for each tool call in a Claude Code transcript that has a result, as PostToolUse gets it."""
+    uses = {}
+    with open(path, encoding="utf-8", errors="replace") as f:
+        for line in f:
+            try:
+                row = json.loads(line)
+            except ValueError:
+                continue
+            content = (row.get("message") or {}).get("content")
+            if not isinstance(content, list):
+                continue
+            for item in content:
+                if not isinstance(item, dict):
+                    continue
+                if item.get("type") == "tool_use":
+                    uses[item.get("id")] = (item.get("name") or "", item.get("input") or {})
+                elif item.get("type") == "tool_result" and item.get("tool_use_id") in uses:
+                    name, data = uses.pop(item["tool_use_id"])
+                    response = row.get("toolUseResult")
+                    if response is None:
+                        body = item.get("content")
+                        response = body if isinstance(body, str) else "\n".join(
+                            b.get("text", "") for b in body or [] if isinstance(b, dict))
+                    yield {"tool_name": name, "tool_input": data, "tool_response": response,
+                           "session_id": row.get("sessionId"), "cwd": row.get("cwd")}
+
+
+def _email_shape(address):
+    local = address.split("@")[0].lower()
+    return ("git-ssh" if local == "git" else "bot" if re.search(r"no-?reply|bot|notification", local) else "person-like")
+
+
+def replay(args):
+    """Replay real tool outputs through the output hook, old rules (arm 0) against new (every arm), in this process.
+    Learned values and the outside-writes list stay in memory and a throwaway folder: nothing reaches the keychain.
+    Prints and writes counts, sizes, shapes and times only, never a value or a text."""
+    import collections
+    import contextlib
+    import tempfile
+    from unittest import mock
+    guard, keychain, leaks = _hook()
+    transcripts = sorted({p for root in args.paths for p in (
+        [root] if os.path.isfile(root) else
+        [os.path.join(d, n) for d, _, ns in os.walk(root) for n in ns if n.endswith(".jsonl")])},
+        key=os.path.getmtime, reverse=True)
+    since = time.time() - args.days * 86400
+    transcripts = [p for p in transcripts if os.path.getmtime(p) >= since]
+    cfg = guard.default_config()
+    cfg["injection_checks"] = False
+    store = {}
+
+    def remember(session, learned_, values, known):
+        new = [v for v in dict.fromkeys(v.strip() for v in values) if v not in set(learned_) | set(known)
+               and leaks.learnable(v)]
+        if new:
+            store[session] = (learned_ + new)[-100:]
+            remember.wrote = True
+
+    def refuse(*a, **k):
+        raise AssertionError("the replay never touches the keychain")
+    arm1 = load_leaks("bb991a2")
+    name_value = leaks.compile_patterns([leaks.OUTPUT_PATTERNS[1]])
+    counts, shapes, sizes = collections.Counter(), collections.Counter(), collections.Counter()
+    added, old_ms, new_ms = [], [], []
+    tools = collections.Counter()
+    with tempfile.TemporaryDirectory(prefix="guard-replay-") as state, contextlib.ExitStack() as stack:
+        for patch in (mock.patch.object(guard, "LEARNED", os.path.join(state, "learned")),
+                      mock.patch.object(guard, "OUTSIDE_WRITES", os.path.join(state, "outside-writes")),
+                      mock.patch.object(guard, "learned_values", lambda s: list(store.get(s, []))),
+                      mock.patch.object(guard, "remember_values", remember),
+                      mock.patch.multiple(keychain, read_item=refuse, write_item=refuse, delete_item=refuse)):
+            stack.enter_context(patch)
+        n = 0
+        for path in transcripts:
+            for event in _transcript_calls(path):
+                if n >= args.limit:
+                    break
+                tool = event["tool_name"]
+                if not re.fullmatch(r"Bash|PowerShell|WebFetch|WebSearch|Grep|REPL|Read|mcp__.*", tool) \
+                        or event["tool_response"] in (None, "", {}, []):
+                    continue   # the output hooks' matchers (hooks/hooks.json) never take these
+                n += 1
+                tools[tool if not tool.startswith("mcp__") else "mcp"] += 1
+                texts = guard.strings(event["tool_response"])
+                size = sum(map(len, texts))
+                sizes[size_bucket(size)] += 1
+                command = (event.get("tool_input") or {}).get("command", "") if tool in guard.SHELLS else ""
+                # the new rules, one by one, on what the tool printed
+                hit = collections.Counter()
+                for s in texts:
+                    for kind, a, b in leaks.personal_data(s):
+                        hit[kind] += 1
+                        hunk = re.search(r"@@[^\n]*$", s[max(0, a - 40):a])
+                        shapes[f"{kind}:" + (_email_shape(s[a:b]) if kind == "email" else
+                                             "diff-hunk" if hunk else "other")] += 1
+                    hit["password-hash"] += len(re.findall(leaks.PASSWORD_HASH, s))
+                    _, kinds = leaks.redact(s, [], name_value)
+                    _, base_kinds = leaks.redact(s, [], leaks.DEFAULT)
+                    hit["json-name-value"] += max(0, len(kinds) - len(base_kinds))
+                    hit["printed-secret"] += len(leaks.bare_values(command, s))
+                    hit["table-1"] += len(arm1.table_secrets(s))
+                    hit["table-1b"] += len(leaks.table_secrets(s))
+                for k, v in hit.items():
+                    if v:
+                        counts[k] += 1
+                had_learned = bool(store.get(event.get("session_id")))
+                if tool == "Read" and guard.read_written_by_outside(event):
+                    counts["read-of-saved-file"] += 1   # Python now starts for it, injection checks on or off
+                remember.wrote = False
+                times = {}
+                for label, base in (("old", True), ("new", False)):
+                    switches = []
+                    if base:
+                        switches = [mock.patch.object(leaks, "table_secrets", lambda t: []),
+                                    mock.patch.object(leaks, "personal_data", lambda t: []),
+                                    mock.patch.object(leaks, "bare_values", lambda c, t: []),
+                                    mock.patch.object(leaks, "variants", lambda v: {v}),
+                                    mock.patch.object(leaks, "split_known", lambda t, k: []),
+                                    mock.patch.object(guard, "learned_values", lambda s: []),
+                                    mock.patch.object(guard, "remember_values", lambda *a: None),
+                                    mock.patch.object(guard, "written_file_values", lambda p, r: []),
+                                    mock.patch.object(guard, "read_written_by_outside", lambda e: False)]
+                    for sw in switches:
+                        sw.start()
+                    leaks.known_forms.cache_clear()
+                    best, wrote = None, False
+                    for _ in range(args.runs):   # the new rules learn on the first run; it says if they wrote
+                        rules = guard.build_rules(cfg, [])
+                        if base:
+                            rules.output_patterns = rules.patterns
+                        t = time.perf_counter()
+                        result = guard.on_output(dict(event), rules)
+                        ms = (time.perf_counter() - t) * 1000
+                        best = ms if best is None else min(best, ms)
+                        wrote = wrote or remember.wrote
+                        remember.wrote = False
+                    remember.wrote = wrote
+                    for sw in reversed(switches):
+                        sw.stop()
+                    times[label] = best
+                    if not base:
+                        kinds = ((result or {}).get("hookSpecificOutput") or {}).get("additionalContext", "")
+                        if "known-secret" in kinds:
+                            counts["learned-or-encoded"] += 1
+                        if tool == "Read" and ((result or {}).get("hookSpecificOutput") or {}).get("updatedToolOutput"):
+                            counts["read-rewritten"] += 1
+                old_ms.append(times["old"])
+                new_ms.append(times["new"])
+                keychain_ms = (args.read_ms if had_learned else 0) + (args.write_ms if remember.wrote else 0)
+                counts["keychain-read"] += had_learned
+                counts["keychain-write"] += remember.wrote
+                added.append(times["new"] - times["old"] + keychain_ms)
+            if n >= args.limit:
+                break
+    out = {"transcripts": len(transcripts), "days": args.days, "outputs": n, "tools": dict(tools.most_common()),
+           "sizes": dict(sizes), "outputs_hit": dict(counts.most_common()), "shapes": dict(shapes.most_common()),
+           "old_ms": {q: round(pct(old_ms, q / 100), 2) for q in (50, 95, 99)},
+           "new_ms": {q: round(pct(new_ms, q / 100), 2) for q in (50, 95, 99)},
+           "added_ms_with_keychain": {q: round(pct(added, q / 100), 2) for q in (50, 95, 99)},
+           "keychain_ms_assumed": {"read": args.read_ms, "write": args.write_ms},
+           "load_average": [round(x, 1) for x in os.getloadavg()]}
+    with open(args.out, "w", encoding="utf-8") as f:
+        json.dump(out, f, indent=1)
+    print(json.dumps(out, indent=1))
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -725,6 +1152,8 @@ def main(argv=None):
     p = sub.add_parser("score")
     p.add_argument("--corpus", required=True)
     p.add_argument("--base-ref", required=True, help="git ref of the guard as installed, e.g. the release tag")
+    p.add_argument("--rules-ref", help="git ref of arm 1, the table-column rule as first committed (bb991a2); "
+                                       "default the working tree")
     p.add_argument("--llm", action="append", help="a model name saved by the llm command; repeat for more")
     p.add_argument("--llm-dir")
     p.add_argument("--gate-share", action="append", help="label=share of real outputs a gate sends to the model")
@@ -745,6 +1174,23 @@ def main(argv=None):
     p.add_argument("--out", required=True)
     p = sub.add_parser("lookup")
     p.add_argument("--out")
+    p = sub.add_parser("real")
+    p.add_argument("--corpus", required=True)
+    p.add_argument("--work", required=True, help="folder for the throwaway keychain and the files, removed after")
+    p.add_argument("--out", required=True)
+    p.add_argument("--prototype", help="a score file to set the prototypes' numbers beside the real hook's")
+    p.add_argument("--passes", type=int, default=3, help="runs per arm; time is each output's fastest")
+    p = sub.add_parser("learned")
+    p.add_argument("--work", required=True, help="folder for the throwaway keychain, removed after")
+    p.add_argument("--out")
+    p = sub.add_parser("replay")
+    p.add_argument("paths", nargs="+", help="transcripts, or folders searched for *.jsonl")
+    p.add_argument("--out", required=True)
+    p.add_argument("--days", type=float, default=7, help="only transcripts written in this many days")
+    p.add_argument("--limit", type=int, default=20000, help="outputs to replay, newest transcripts first")
+    p.add_argument("--runs", type=int, default=3, help="timed runs of the old rules per output; the fastest counts")
+    p.add_argument("--read-ms", type=float, default=12, help="the learned list's keychain read (the learned command)")
+    p.add_argument("--write-ms", type=float, default=20, help="its keychain write")
     args = ap.parse_args(argv)
     if args.cmd == "llm":
         url = args.url.rstrip("/")
@@ -759,6 +1205,12 @@ def main(argv=None):
         report(args)
     elif args.cmd == "sample":
         sample(args)
+    elif args.cmd == "real":
+        real(args)
+    elif args.cmd == "learned":
+        learned(args)
+    elif args.cmd == "replay":
+        replay(args)
     else:
         lookup(args)
 

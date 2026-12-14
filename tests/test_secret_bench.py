@@ -1,10 +1,15 @@
 """bench/secrets: the corpus generator and the harness that scores detector setups on it.
 
 Fake values are assembled at runtime; nothing here is a real secret."""
+import contextlib
+import io
 import json
 import os
 import re
+import shutil
+import subprocess
 import sys
+import tempfile
 import threading
 import unittest
 import urllib.parse
@@ -152,6 +157,79 @@ class LaterArmTests(unittest.TestCase):
         found = harness.password_hashes(f"hash {bcrypt}\necho $1$2 $@ ${{PASSWORD}}")
         # Assert
         self.assertEqual(found, [(5, 5 + len(bcrypt))])
+
+
+@unittest.skipUnless(sys.platform == "darwin", "the real hook keeps learned values in the macOS keychain")
+class RealHookTests(unittest.TestCase):
+    """The real mode runs scripts/guard.py itself, learned values in a throwaway keychain."""
+
+    def setUp(self):
+        self.work = tempfile.mkdtemp(prefix="guard-bench-test-")
+        self.keychain = os.path.join(self.work, "t.keychain-db")
+        harness._throwaway_keychain(self.keychain)
+        self.guard, _, self.leaks = harness._hook()
+        self.cases = [case("a0", "s1", 0, f"DB_PASSWORD={VALUE}", [VALUE]),
+                      case("a1", "s1", 1, f"3:**{VALUE}**;", [VALUE])]
+
+    def tearDown(self):
+        subprocess.run(["/usr/bin/security", "delete-keychain", self.keychain], capture_output=True)
+        shutil.rmtree(self.work, ignore_errors=True)
+
+    def test_learning_arm_redacts_the_later_form(self):
+        # Act
+        results = harness.run_real(self.guard, self.leaks, self.cases, {}, {"learn": True}, self.keychain, self.work)
+        # Assert
+        self.assertEqual(harness.judge(self.cases[1], results["a1"][0])[0], [True])
+
+    def test_arms_off_leave_the_later_form(self):
+        # Act
+        results = harness.run_real(self.guard, self.leaks, self.cases, {}, {}, self.keychain, self.work)
+        # Assert
+        self.assertEqual(harness.judge(self.cases[1], results["a1"][0])[0], [False])
+
+
+def transcript_rows(test, *rows):
+    folder = tempfile.mkdtemp(prefix="guard-bench-test-")
+    test.addCleanup(shutil.rmtree, folder, True)
+    path = os.path.join(folder, "t.jsonl")
+    with open(path, "w", encoding="utf-8") as f:
+        f.writelines(json.dumps(row) + "\n" for row in rows)
+    return path
+
+
+def bash_rows(tool_id, command, stdout):
+    return ({"type": "assistant", "sessionId": "s1", "cwd": "/r", "message": {"content": [
+                {"type": "tool_use", "id": tool_id, "name": "Bash", "input": {"command": command}}]}},
+            {"type": "user", "sessionId": "s1", "cwd": "/r", "toolUseResult": {"stdout": stdout, "stderr": ""},
+             "message": {"content": [{"type": "tool_result", "tool_use_id": tool_id, "content": stdout}]}})
+
+
+class ReplayTests(unittest.TestCase):
+    def test_each_tool_result_is_paired_with_its_call(self):
+        # Arrange
+        orphan = {"type": "user", "sessionId": "s1", "message": {"content": [
+            {"type": "tool_result", "tool_use_id": "t9", "content": "no call"}]}}
+        path = transcript_rows(self, *bash_rows("t1", "echo hi", "hi"), orphan)
+        # Act
+        events = list(harness._transcript_calls(path))
+        # Assert
+        self.assertEqual(events, [{"tool_name": "Bash", "tool_input": {"command": "echo hi"},
+                                   "tool_response": {"stdout": "hi", "stderr": ""}, "session_id": "s1", "cwd": "/r"}])
+
+    def test_replay_writes_and_prints_counts_never_values(self):
+        # Arrange
+        email = "jane.doe@" + "mail.invalid"
+        path = transcript_rows(self, *bash_rows("t1", "cat notes", f"DB_PASSWORD={VALUE}\n{email}"),
+                               *bash_rows("t2", "awk x notes", f"3:**{VALUE}**;"))
+        out = os.path.join(os.path.dirname(path), "replay.json")
+        printed = io.StringIO()
+        with contextlib.redirect_stdout(printed):
+            # Act
+            harness.main(["replay", "--out", out, "--runs", "1", path])
+        # Assert
+        written = open(out, encoding="utf-8").read()
+        hit = json.loads(written)["outputs_hit"]
+        self.assertEqual(([v for v in (VALUE, email) if v in written + printed.getvalue()], hit.get("email")), ([], 1))
 
 
 class BarTests(unittest.TestCase):

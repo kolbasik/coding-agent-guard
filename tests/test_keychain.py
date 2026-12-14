@@ -73,6 +73,33 @@ class SecretValuesTests(unittest.TestCase):
         with self.assertRaises(OSError):
             keychain.secret_values("secrets/*", self.path)
 
+    def test_written_item_reads_back_with_quotes_and_backslashes(self):
+        # Arrange
+        value = '["s3cret-Known-Value", "with \\"quotes\\" and \\\\ too"]'
+        keychain.write_item("guard-test learned", "s1", value, self.path)
+        # Act
+        stored = keychain.read_item("guard-test learned", "s1", self.path)
+        # Assert
+        self.assertEqual(stored, value)
+
+    def test_rewritten_item_holds_the_new_value(self):
+        # Arrange
+        keychain.write_item("guard-test learned", "s1", "first-Value-1", self.path)
+        keychain.write_item("guard-test learned", "s1", KNOWN, self.path)
+        # Act
+        stored = keychain.read_item("guard-test learned", "s1", self.path)
+        # Assert
+        self.assertEqual(stored, KNOWN)
+
+    def test_missing_or_deleted_item_reads_as_none(self):
+        # Arrange
+        keychain.write_item("guard-test learned", "s1", KNOWN, self.path)
+        keychain.delete_item("guard-test learned", "s1", self.path)
+        # Act
+        stored = [keychain.read_item("guard-test learned", account, self.path) for account in ("s1", "s2")]
+        # Assert
+        self.assertEqual(stored, [None, None])
+
     def test_guard_redacts_keychain_values(self):
         # Arrange
         cfg = guard.default_config()
@@ -82,6 +109,55 @@ class SecretValuesTests(unittest.TestCase):
             known = guard.known_secrets(cfg)
         # Assert
         self.assertIn(KNOWN, known)
+
+
+class WriteItemTests(unittest.TestCase):
+    def test_value_goes_on_stdin_never_in_the_command_line(self):
+        # Arrange
+        done = subprocess.CompletedProcess([], 0, "", "")
+        with mock.patch.object(keychain.subprocess, "run", return_value=done) as run:
+            # Act
+            keychain.write_item("guard-test learned", "s1", KNOWN)
+        # Assert
+        args, kwargs = run.call_args
+        hexed = KNOWN.encode().hex()
+        self.assertEqual((any(KNOWN in a or hexed in a for a in args[0]), hexed in kwargs["input"]), (False, True))
+
+    def test_value_too_long_for_one_line_raises_oserror_before_security_runs(self):
+        # Arrange
+        value = "x" * keychain.LINE
+        with mock.patch.object(keychain.subprocess, "run") as run, self.assertRaises(OSError):
+            # Act
+            keychain.write_item("guard-test learned", "s1", value)
+        # Assert
+        self.assertFalse(run.called)
+
+    def test_home_without_keychains_raises_oserror_before_security_runs(self):
+        # Arrange
+        with tempfile.TemporaryDirectory() as home, mock.patch.dict(os.environ, {"HOME": home}), \
+                mock.patch.object(keychain.subprocess, "run") as run, self.assertRaises(OSError):
+            # Act
+            keychain.write_item("guard-test learned", "abc123", KNOWN)
+        # Assert
+        self.assertFalse(run.called)
+
+    def test_home_without_keychains_read_raises_oserror_before_security_runs(self):
+        # Arrange
+        with tempfile.TemporaryDirectory() as home, mock.patch.dict(os.environ, {"HOME": home}), \
+                mock.patch.object(keychain.subprocess, "run") as run, self.assertRaises(OSError):
+            # Act
+            keychain.read_item("guard-test learned", "abc123")
+        # Assert
+        self.assertFalse(run.called)
+
+    def test_home_without_keychains_delete_runs_no_security(self):
+        # Arrange
+        with tempfile.TemporaryDirectory() as home, mock.patch.dict(os.environ, {"HOME": home}), \
+                mock.patch.object(keychain.subprocess, "run") as run:
+            # Act
+            keychain.delete_item("guard-test learned", "abc123")
+        # Assert
+        self.assertFalse(run.called)
 
 
 if __name__ == "__main__":

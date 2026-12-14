@@ -4,7 +4,8 @@
                  IDs, and flags instruction-like text in output from outside sources.
   guard.py read-in
                  PostToolUse for Read. Flags instruction-like text in a file whose text came from
-                 outside (external_files); never rewrites what Read showed.
+                 outside (external_files); redacts what Read showed only of a file an outside
+                 command of the session wrote.
   guard.py out   PreToolUse. Denies a call that would send a secret or a personal ID
                  off the machine, and a Read or Grep of a credential file; blocks, or asks
                  the user before, a command an ask rule names; flags injection and warn-rule hits
@@ -408,6 +409,8 @@ def build_rules(cfg, known):
     return SimpleNamespace(
         known=known,
         patterns=leaks.compile_patterns([(p["name"], p["pattern"]) for p in cfg["secret_patterns"]]),
+        output_patterns=leaks.compile_patterns([(p["name"], p["pattern"]) for p in cfg["secret_patterns"]]
+                                               + leaks.OUTPUT_PATTERNS),
         external=_commands(cfg["external_commands"]),
         outbound=_commands(cfg["outbound_commands"]),
         text=_commands(cfg["text_commands"]),
@@ -555,6 +558,90 @@ def remember_writes(session, paths):
             f.writelines(os.path.realpath(p) + "\n" for p in paths)
 
 
+def read_written_by_outside(event):
+    """True when a Read shows a file an outside command of this session wrote."""
+    path = (event.get("tool_input") or {}).get("file_path")
+    if not isinstance(path, str) or not path:
+        return False
+    written = written_by_outside(event.get("session_id"))
+    return bool(written) and any(p in written for p in (path, os.path.realpath(path)))
+
+
+def written_file_values(paths, rules):
+    """The values the output rules find in the files an outside command wrote without printing them."""
+    values = []
+    for text in filter(None, map(read_text, paths)):
+        leaks.redact_output(text, rules.known, rules.output_patterns, "", values)
+    return values
+
+
+# Values output had redacted, remembered for the rest of the session so they are redacted wherever they turn up
+# again, in any form a rule cannot read. They are kept in the macOS keychain, one item per session, never in a file:
+# a file here only marks that a session has some, so a session without one never starts `security`. Elsewhere
+# nothing is kept between calls.
+LEARNED = os.path.join(os.path.expanduser("~"), ".claude", "coding-agent-guard", "learned")
+LEARNED_SERVICE = "coding-agent-guard learned values"
+LEARNED_KEYCHAIN = None   # the default keychain; tests and the benchmark name a throwaway one
+# A `security -i` line holds 4,096 characters and the value goes as hex: about 100 values. One item costs one read
+# of about 12 ms; more items or a longer list would cost each output more (bench/secrets/results.md).
+LEARNED_BYTES = 1800
+LEARNED_DAYS = 7   # a session that never ended cleanly leaves its item this long
+
+
+def _learned_marker(session):
+    if sys.platform != "darwin" or not isinstance(session, str) or not re.fullmatch(r"[\w-]+", session):
+        return None
+    return os.path.join(LEARNED, session)
+
+
+def learned_values(session):
+    """The values this session's outputs and saved files had redacted, oldest first."""
+    marker = _learned_marker(session)
+    if not marker or not os.path.isfile(marker):
+        return []
+    import keychain
+    try:
+        stored = keychain.read_item(LEARNED_SERVICE, session, LEARNED_KEYCHAIN)
+        return [v for v in json.loads(stored) if isinstance(v, str)] if stored else []
+    except (OSError, ValueError) as e:
+        sys.stderr.write(f"coding-agent-guard: learned values unreadable ({type(e).__name__}); rules still apply\n")
+        return []
+
+
+def remember_values(session, learned, values, known):
+    """Add the new values worth remembering to the session's list, dropping the oldest past LEARNED_BYTES."""
+    marker = _learned_marker(session)
+    have = set(learned) | set(known)
+    new = [v for v in dict.fromkeys(v.strip() for v in values) if v not in have and leaks.learnable(v)]
+    if not marker or not new:
+        return
+    kept = learned + new
+    while len(json.dumps(kept)) > LEARNED_BYTES:   # shortcut: oldest out first; a busier session needs more items
+        kept.pop(0)
+    import keychain
+    try:
+        keychain.write_item(LEARNED_SERVICE, session, json.dumps(kept), LEARNED_KEYCHAIN)
+    except OSError as e:
+        sys.stderr.write(f"coding-agent-guard: learned values not kept ({type(e).__name__})\n")
+        return
+    os.makedirs(LEARNED, exist_ok=True)
+    open(marker, "w").close()   # empty; its time says when the session last learned
+
+
+def forget_values(session):
+    """At the session's end: drop its list, and any a session left that ended without one."""
+    marker = _learned_marker(session)
+    if not marker or not os.path.isdir(LEARNED):
+        return
+    import keychain
+    stale = time.time() - LEARNED_DAYS * 86400
+    for name in os.listdir(LEARNED):
+        path = os.path.join(LEARNED, name)
+        if re.fullmatch(r"[\w-]+", name) and (name == session or os.path.getmtime(path) < stale):
+            keychain.delete_item(LEARNED_SERVICE, name, LEARNED_KEYCHAIN)
+            os.remove(path)
+
+
 def shell_write_paths(command, cwd):
     """Files a command line writes: redirection targets, the files tee and Out-File are given, and what curl, wget and
     Invoke-WebRequest save to (-o, -O, --output, --output-document, -OutFile)."""
@@ -599,29 +686,39 @@ def on_output(event, rules):
     # so is a file a shell or file tool reads when its text came from outside.
     external = tool not in SHELLS + FILE_TOOLS or bool(rules.external.search(command)) or reads_outside_file(event, rules)
     check = external and rules.injection   # outside text, checked for instruction-like text
-    if check and tool in SHELLS:   # what it saved holds outside text too: `gh pr diff 7 > pr.diff`
-        remember_writes(event.get("session_id"), shell_write_paths(command, event.get("cwd") or os.getcwd()))
-    # Read is checked only for outside text, and never rewritten: Edit needs a file's exact bytes from it.
+    session = event.get("session_id")
+    # What an outside command saved holds outside text too (`gh pr diff 7 > pr.diff`), and its secrets are redacted
+    # wherever they turn up later in the session, as are the values any output here had redacted.
+    written = shell_write_paths(command, event.get("cwd") or os.getcwd()) if external and tool in SHELLS else []
+    remember_writes(session, written)
+    file_values = written_file_values(written, rules)
+    learned = learned_values(session)
+    # Read is checked for outside text, and rewritten only for a file an outside command of this session wrote: Edit
+    # needs any other file's exact bytes from it.
     read = tool == "Read"
+    rewrite_read = read and not codex and not agy and isinstance(response, dict) and read_written_by_outside(event)
+    shown = response
     if read:
-        response = read_content(response) if check else None
+        response = read_content(response) if check or rewrite_read else None
         if response is None:
             return None
-    kinds, hits = [], []
+    kinds, hits, values = [], [], []
+    known = rules.known + learned + file_values
 
     def fn(s):
         if check:
             hits.extend(injection.hits(rules.trusted_lines.sub("", s)))
-        cleaned, found = leaks.redact(injection.strip_invisible(s), rules.known, rules.patterns)
+        cleaned, found = leaks.redact_output(injection.strip_invisible(s), known, rules.output_patterns, command, values)
         kinds.extend(found)
         return cleaned
 
     output = ({k: response[k] for k in REPL_OUTPUT if k in response} if tool == "REPL" and isinstance(response, dict)
               else response)
-    redacted = walk(output, fn)   # for Read, only what the scoring server and the log get
+    redacted = walk(output, fn)   # for a Read left as it is, only what the scoring server and the log get
     updated = {**response, **redacted} if output is not response else redacted
-    if read:
-        kinds = []   # the model saw the file as it is, so there is no redaction to tell it about
+    if read and not rewrite_read:
+        kinds, values = [], []   # the model saw the file as it is, so there is no redaction to tell it about
+    remember_values(session, learned, file_values + values, rules.known)
     rules.call = {"direction": "in", "external": external, "log": True}
     if check:
         # Send the redacted text: the server is local, but a secret still has no reason to travel.
@@ -650,8 +747,8 @@ def on_output(event, rules):
     if agy:
         return {"withhold": notes[0]} if kinds else {"note": "\n".join(notes)} if notes else None
     out = {}
-    if updated != response and not codex and not read:
-        out["updatedToolOutput"] = updated
+    if updated != response and not codex and (not read or rewrite_read):
+        out["updatedToolOutput"] = {**shown, "file": {**shown["file"], "content": updated}} if read else updated
     if notes:
         out["additionalContext"] = "\n".join(notes)
     return {"hookSpecificOutput": {"hookEventName": "PostToolUse", **out}} if out else None
@@ -1241,7 +1338,8 @@ def scrub_transcript(event):
     if not mask and not transcript.pending(path, state, mask=False):   # switched off: no rows since the last count
         return
     started = time.perf_counter()
-    found = transcript.scrub(path, state, known_secrets(cfg), build_rules(cfg, []).patterns, mask=mask)
+    known = known_secrets(cfg) + learned_values(event.get("session_id"))
+    found = transcript.scrub(path, state, known, build_rules(cfg, []).output_patterns, mask=mask)
     if found and cfg["log_file"]:
         report.record(_project_path(cfg["log_file"]),
                       {"session": event.get("session_id"), "direction": "transcript", "hook": event.get("hook_event_name"),
@@ -1282,7 +1380,7 @@ def sweep(argv):
             ap.error(f"no such file or folder: {root}")
 
     cfg = load_config()
-    known, patterns = known_secrets(cfg), build_rules(cfg, []).patterns
+    known, patterns = known_secrets(cfg), build_rules(cfg, []).output_patterns
     started, size, copied, gone = time.time(), 0, 0, 0
     kinds, folders, totals, skipped_in = collections.Counter(), collections.Counter(), collections.Counter(), []
     for path, folder in sorted(files.items()):
@@ -1337,8 +1435,8 @@ def main():
         sweep(sys.argv[2:])
         return
     # read and agy-read are out for file reads, which scripts/run answers itself when they cannot name a credential
-    # file; read-in and agy-read-in are in for what a Read showed, answered there when it cannot be outside text or
-    # injection checks are off
+    # file; read-in and agy-read-in are in for what a Read showed, answered there when it cannot be outside text, or
+    # injection checks are off and no outside command of the session wrote the file
     handler = {"in": on_output, "out": on_input, "read": on_input, "read-in": on_output,
                "agy-in": on_output, "agy-out": on_input, "agy-read": on_input, "agy-read-in": on_output}.get(mode)
     if handler is None and mode not in ("agy-warn", "scrub"):
@@ -1352,6 +1450,8 @@ def main():
         return
     if mode == "scrub":
         scrub_transcript(event)   # prints nothing: a Stop hook's decision would keep Claude going
+        if event.get("hook_event_name") == "SessionEnd":
+            forget_values(event.get("session_id"))
         return
     raw = event
     if mode.startswith("agy-"):
