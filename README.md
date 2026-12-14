@@ -34,7 +34,9 @@ It never checks your own prompts.
   `Get-ChildItem env:`, an XML `key`/`name` and `value` pair or element, and a
   `--password value` flag. A name that only refers to a secret (`SECRET_ID`,
   `TOKEN_FILE`, `NextToken`, `input_tokens`, `PublicKeyToken`), and a path, a
-  plain URL or a code expression under a secret's name, are left alone.
+  plain URL or a code expression under a secret's name, are left alone. A
+  value ends at its line's end, real or JSON-escaped (`\n`): an empty
+  `api_key=` redacts nothing on the next line.
 - **Secret tables:** in a Markdown or Confluence pipe table, also one inside a
   JSON string, each one-word cell of a column whose header names a secret by
   those words, down to the table's end, and the value of a two-cell
@@ -50,8 +52,8 @@ In tool output only, never in what a call sends:
 
 - **Password hashes:** bcrypt, crypt (MD5, SHA, yescrypt, Apache), Argon2, Apache Shiro, Django and ASP.NET Core Identity.
 - **JSON name/value pairs:** the value beside a `"name"` or `"key"` that names a secret, `{"name": "DB_PASSWORD", "insecure_value": "…"}`.
-- **Values printed bare:** each one-word line a command prints when it reads a secret-named variable (`printenv API_TOKEN`) or a secret store (`aws ssm get-parameter --with-decryption`, `security find-generic-password -w`, `op read`).
-- **Personal data:** e-mail addresses outside test domains (`example.com`, `.test`, GitHub's noreply) and international phone numbers (`+44 7700 900123`).
+- **Values printed bare:** each one-word line a command prints when it prints a secret-named variable (`printenv API_TOKEN`, `echo "$DB_PASSWORD"`, PowerShell's `$env:API_TOKEN` alone) or reads a secret store into its output (`aws ssm get-parameter --with-decryption`, `security find-generic-password -w`, `op read`); a variable it only uses (`curl -H "Bearer $TOKEN"`, `${TOKEN:+set}`) does not count.
+- **Personal data:** e-mail addresses outside test domains (`example.com`, `.test`, GitHub's noreply) and international phone numbers (`+44 7700 900123`), but not a timezone offset after a date or time (`11:03:00 2026 +0100`), a `+` inside base64 or a version, or a `+000` placeholder.
 - **Known values in other forms:** URL-encoded, JSON-escaped, HTML-escaped, base64, or split by whitespace or markup (`<wbr>`, `**`, a wrapped line).
 - **Learned values:** a value redacted once is redacted in the rest of the session's output wherever it turns up (`3:**value**;`); on macOS only, kept in the keychain, about 100 per session, oldest dropped, deleted when the session ends.
 - **Saved pages:** a file an outside command saves without printing it (`curl -o page.json`, `gh api … > page.json`) is read, and its values are learned the same way, for that call and the rest of the session.

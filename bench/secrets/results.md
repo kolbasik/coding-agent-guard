@@ -398,6 +398,39 @@ values in memory, never the keychain. Counts and shapes only.
   it (`curl -H "Authorization: Bearer $TOKEN" … | jq`). The corpus has neither shape, so the bar did not see them;
   learning then carries such a value through the session (140 later hits came from values first redacted as bare).
 
+### Phone and bare-value rules tightened
+
+Both rules were narrowed on 2026-12-14 after the replay above, and measured again on the 20,000 newest outputs of the
+623 transcripts written in the 7 days before 12:16, this session's own left out (its masked shape printouts read as
+phone numbers). False redactions, counted by shape:
+
+| Rule | Before: outputs / matches | False | After: outputs / matches | False |
+|---|---|---|---|---|
+| Phone numbers | 18 / 33 | 32: 25 a `+` inside a word, version or base64, 7 a country code starting with 0 (git and ISO offsets such as `+0100`, the `+000 000 0000` placeholder) | 1 / 1 | 0 |
+| Values printed bare | 8 / 35 lines | 35: every one a secret-named variable used, not printed (6 outputs of `echo "key=${KEY:+set}"` set-checks, 2 of a header in a command) | 0 / 0 | 0 |
+
+- **Phone numbers** now need no word, `+`, `/`, `=` or `.` before the `+` and no word character after the number, a
+  country code that does not start with 0, and, for a match that starts like a timezone offset (`+1100`, `+01:00`),
+  no date or clock time within 40 characters before it on its line. The one match left is a phone-shaped string in
+  JSON.
+- **Values printed bare** now need the value printed: `printenv NAME`, `$NAME` or `${NAME}` given to `echo`,
+  `printf`, `print`, `Write-Output` or `Write-Host`, or a PowerShell statement that is `$env:NAME` or
+  `GetEnvironmentVariable('NAME')` alone; `${NAME:+x}` and `${#NAME}` do not count, nor do heredoc lines or a store
+  read inside `$( )`.
+- **Assignments across a line end** (a rule from 0.1.27 on): `api_key=` with nothing after it took the next line as
+  its value, so `echo "api_key=${KEY:+set}"; date` hid the time; in JSON-escaped text (the name, `=`, then a
+  backslash and an n) it took the rest of the string. Name and value now share a line, and an escaped `\n` or `\r`
+  ends a value as a real one does (`\t` too, outside quotes). On the same outputs: 1 such value before (a
+  7-character line under a `key:`), none after; the base rules' redactions went from 35 to 34. Again at 12:41, on
+  the 20,000 newest outputs of 829 transcripts: 17 values crossed a real line break before (every one of the base
+  rules' 17 redactions there, under names such as `key:` at a line's end), none after. No output held an escaped
+  break; that case came from the push scan of this change's own test file, which 0.1.28 blocked.
+- **E-mail patterns** start only where a run of address characters starts. Tried inside a run, the anonymizer's
+  pattern took 2.5 s on the 32,500-character text of `test_server`'s judge-window test, which timed out its 5 s
+  request under load (1 run in 7 on 2026-12-14); now 38 ms at 100,000 characters, with the same matches.
+- **Corpus:** recall and false redactions unchanged on all 13 real-hook arms (personal data 38 of 50, bare values 24
+  of 24, the same 14 negatives).
+
 ## What this does not measure
 
 - **Real traffic.** Every case is generated, so the rates describe this corpus: its mix of sources and its

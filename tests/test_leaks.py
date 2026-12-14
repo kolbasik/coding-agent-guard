@@ -3,6 +3,7 @@ import base64
 import json
 import os
 import sys
+import time
 import unittest
 import urllib.parse
 
@@ -31,6 +32,35 @@ class RedactTests(unittest.TestCase):
         cleaned, _ = leaks.redact(text, [])
         # Assert
         self.assertEqual(cleaned, "Server=db;Password=[REDACTED:password];Database=x")
+
+    def test_empty_value_at_line_end_redacts_nothing_on_the_next_line(self):
+        # Arrange: echo "api_key=${KEY:+set}" with the key unset, then date; split so this file holds no assignment
+        text = "probe api_key" + "=\n12:00:00\nend\n"
+        # Act
+        result = leaks.redact(text, [])
+        # Assert
+        self.assertEqual(result, (text, []))
+
+    def test_escaped_line_break_or_tab_ends_value_as_real_one_does(self):
+        # Arrange: the same output JSON-escaped, a backslash then n, r or t; split so this file holds no assignment
+        escaped = ["probe api_key" + "=" + "\\" + c + "12:00:00 end" for c in "nrt"]
+        quoted = "probe api_key" + "='" + "\\" + "n12:00:00 end'"
+        stops = "api_key" + "=Zq8vT3mX" + "\\" + "nend"
+        texts = escaped + [quoted, stops]
+        # Act
+        results = [leaks.redact(t, []) for t in texts]
+        # Assert
+        self.assertEqual(results, [(t, []) for t in texts[:-1]]
+                         + [("api_key" + "=[REDACTED:password]" + "\\" + "nend", ["password"])])
+
+    def test_long_word_run_is_anonymized_in_linear_time(self):
+        # Arrange: tried at every start inside the run, the e-mail pattern took 2.5 s at 32 KB, 24 s at 100 KB
+        text = "x" * 100_000
+        started = time.perf_counter()
+        # Act
+        leaks.anonymize(text)
+        # Assert
+        self.assertLess(time.perf_counter() - started, 1.0)
 
     def test_password_placeholder_is_kept(self):
         # Arrange
@@ -440,6 +470,26 @@ class OutputRuleTests(unittest.TestCase):
         self.assertEqual(cleaned, "[REDACTED:email], bot@example.com, 1+bot@users.noreply.github.com, "
                                   "first.last@corp.invalid, call [REDACTED:phone]")
 
+    def test_timezone_offsets_base64_and_zero_placeholder_are_no_phone_numbers(self):
+        # Arrange: git log and ISO timestamps with an offset, a + inside base64 and a version, a +000 placeholder
+        text = ("Date:   Mon Dec 14 11:03:00 2026 +0100 4207efe\n2026-12-14T10:55:02.123+1100 123 started\n"
+                "blob aGVsbG8+1234567xyz, build 1.2.3+20261214 1234, phone \"+000 000 0000\"")
+        # Act
+        _, kinds = leaks.redact_output(text, [], OUTPUT)
+        # Assert
+        self.assertEqual(kinds, [])
+
+    def test_secret_variable_only_used_prints_nothing_bare(self):
+        # Arrange: one output line, and commands that use a secret variable or a store read without printing them
+        commands = ['curl -s -H "Authorization: Bearer $GITHUB_TOKEN" https://api.example.com/x | jq -r ".[].id"',
+                    'echo "key=${API_KEY:+set}"', 'T=$(security find-generic-password -s app -w) && curl -u "x:$T" x',
+                    "pwsh -c '$t = $env:API_TOKEN; Invoke-RestMethod https://example.com'",
+                    "python3 - <<'PY'\necho $DB_PASSWORD\nPY"]
+        # Act
+        redacted = [c for c in commands if leaks.redact_output(f"{FAKE}\n", [], OUTPUT, command=c)[1]]
+        # Assert
+        self.assertEqual(redacted, [])
+
     def test_line_printed_by_secret_variable_read_is_redacted(self):
         # Arrange
         text = f"{FAKE}\n"
@@ -483,6 +533,15 @@ class OutputRuleTests(unittest.TestCase):
         leaks.redact_output(text, [], OUTPUT, values=values)
         # Assert
         self.assertEqual(sorted(values), sorted([FAKE, BCRYPT, "jane.doe@" + "mail.invalid"]))
+
+    def test_long_word_run_output_is_redacted_in_linear_time(self):
+        # Arrange
+        text = "x" * 100_000
+        started = time.perf_counter()
+        # Act
+        leaks.redact_output(text, [], OUTPUT)
+        # Assert
+        self.assertLess(time.perf_counter() - started, 1.0)
 
     def test_short_numeric_lowercase_path_and_marked_values_are_not_learnable(self):
         # Arrange

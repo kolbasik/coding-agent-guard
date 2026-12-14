@@ -16,6 +16,7 @@ REPO = os.path.dirname(os.path.abspath(SCRIPTS))
 REPO_IN_TEMP = bool(re.search(r"/(?:tmp|temp|downloads)/|/var/folders/", REPO.replace("\\", "/").lower() + "/"))
 sys.path.insert(0, SCRIPTS)
 import guard  # noqa: E402
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))   # isolated_store, run by any name
 import isolated_store  # noqa: E402
 
 GITHUB = "gh" + "p_" + "A1b2C3d4" * 5

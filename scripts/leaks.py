@@ -14,12 +14,15 @@ import urllib.parse
 SECRET_WORDS = (r"passw(?:or)?d|pwd|passphrase|(?<![a-z])pass(?![a-z])|secret|token|api[_-]?key|access[_-]?key|private[_-]?key"
                 r"|credentials?|conn(?:ection)?[_-]?str(?:ing)?")
 _NAME = rf"[\w.-]*?(?:{SECRET_WORDS})[\w.-]*"
+# A JSON-escaped line break or tab ends a value where a real one does: \n and \r in quotes, also \t outside.
+_QUOTED_ON_LINE = r"(?!\\[nr])"
+_ON_LINE = r"(?!\\[nrt])"
 
 # A group named v marks the secret part of a match; without one the whole match is the secret.
 # A group named n holds the key's name, so a name that only refers to a secret (an id, a path, a count) is let through.
 SECRET_PATTERNS = [
     ("aws-key-id", r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"),
-    ("aws-secret", r"(?i)aws_secret_access_key\s*[=:]\s*(?P<v>[A-Za-z0-9/+=]{40})"),
+    ("aws-secret", r"(?i)aws_secret_access_key[ \t]*[=:][ \t]*(?P<v>[A-Za-z0-9/+=]{40})"),
     ("github-token", r"\b(?:gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{22,})"),
     ("gitlab-token", r"\bglpat-[A-Za-z0-9_-]{20,}"),
     ("atlassian-token", r"\bATATT[A-Za-z0-9_=-]{20,}"),
@@ -39,10 +42,12 @@ SECRET_PATTERNS = [
     ("password", rf"(?i)\b(?:key|name)\s*=\s*\"(?P<n>[^\"]*?(?:{SECRET_WORDS})[^\"]*)\"\s+value\s*=\s*\"(?P<v>[^\"]{{6,}})\""),
     # <DbPassword>…</DbPassword>
     ("password", rf"(?i)<(?P<n>[\w:.-]*?(?:{SECRET_WORDS})[\w:.-]*)>(?P<v>[^<\s]{{6,}})</(?P=n)>"),
-    # quoted, spaces allowed: DB_PASSWORD="…", "clientSecret": "…", $env:API_TOKEN = '…'
-    ("password", rf"(?i)(?<![\w.-])(?P<n>{_NAME})[\"']?\s*[=:]\s*(?P<q>[\"'])(?P<v>[^\"'\r\n]{{6,}})(?P=q)"),
+    # quoted, spaces allowed: DB_PASSWORD="…", "clientSecret": "…", $env:API_TOKEN = '…'. Name and value share a line:
+    # an empty api_key= at a line's end has nothing to redact, not the next line, JSON-escaped (\n) or not.
+    ("password", rf"(?i)(?<![\w.-])(?P<n>{_NAME})[\"']?[ \t]*[=:][ \t]*(?P<q>[\"'])"
+                 rf"(?P<v>(?:{_QUOTED_ON_LINE}[^\"'\r\n]){{6,}})(?P=q)"),
     # unquoted: DB_PASSWORD=…, Password=…; in a connection string, api_key: …, ?X-Amz-Security-Token=…&
-    ("password", rf"(?i)(?<![\w.-])(?P<n>{_NAME})[\"']?\s*[=:]\s*(?P<v>[^\s;'\",}}&]{{6,}})"),
+    ("password", rf"(?i)(?<![\w.-])(?P<n>{_NAME})[\"']?[ \t]*[=:][ \t]*(?P<v>(?:{_ON_LINE}[^\s;'\",}}&]){{6,}})"),
     # a NAME  VALUE table row, as PowerShell prints Get-ChildItem env: or a hashtable
     ("password", rf"(?im)^[ \t]*(?P<n>{_NAME})[ \t]{{2,}}(?P<v>\S{{6,}})[ \t]*$"),
     # --password …, --token '…'
@@ -228,12 +233,32 @@ OUTPUT_PATTERNS = [
     ("password", rf'(?i)"(?:name|key|parameterkey)"\s*:\s*"(?P<n>[^"]*?(?:{SECRET_WORDS})[^"]*)"(?:{_PAIR}){{0,3}}'
                  rf'\s*,\s*"(?:value|insecure_value|secure_value|parametervalue)"\s*:\s*"(?P<v>[^"]{{6,}})"'),
 ]
-EMAIL = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
+# Starts only where a run of address characters starts: tried inside one, a long run (a blob, a minified line) costs
+# time quadratic in its length, seconds at 32 KB, and finds nothing more.
+EMAIL = re.compile(r"(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
 # Test and placeholder addresses, the allowance bench/secrets/corpus.py labels by: keep the two in step.
 TEST_EMAIL = re.compile(r"^first\.last@|@example\.(?:com|org)$|\.test$|@(?:users\.)?noreply\.github\.com$")
-PHONE = re.compile(r"\+[0-9]{2,3}[ -]?[0-9]{2,4}[ -]?[0-9]{3,}")   # international form only
-# A command that prints a secret-named variable or reads a secret store prints the value bare.
-SECRET_READ_VAR = re.compile(r"(?:\bprintenv\s+|\$env:|\$\{?|GetEnvironmentVariable\(\s*['\"])(?P<n>[A-Za-z_]\w*)")
+# International form only, not inside a word or base64 (a version's +build, a blob), no country code starting with 0
+# (a timezone offset, a +000 placeholder): on 20,000 real outputs the looser pattern matched 33 times, 32 of them such.
+PHONE = re.compile(r"(?<![\w+/=.])\+[1-9][0-9]{1,2}[ -]?[0-9]{2,4}[ -]?[0-9]{3,}(?!\w)")
+# A timezone offset (+0100, +01:00) is no phone number when a date or a clock time comes just before it on its line:
+# git log, ISO timestamps.
+_OFFSET = re.compile(r"\+(?:0\d|1[0-4]):?[0-5]\d(?!\d)")
+_DATE_OR_TIME = re.compile(r"(?:\d{4}-\d{2}-\d{2}|\d{1,2}:\d{2})[^\n]{0,24}$")
+# A command prints a variable's value bare with printenv NAME, with $NAME given to echo, printf, print, Write-Output or
+# Write-Host, or with a PowerShell statement that is $env:NAME or GetEnvironmentVariable('NAME') alone; a variable a
+# command only uses (curl -H "Bearer $TOKEN", ${TOKEN:+set}) prints nothing. Measured on 20,000 real outputs
+# (bench/secrets/results.md): the looser rule redacted 8 outputs, all of them variables used, none printed.
+_PRINTENV = re.compile(r"\bprintenv\s+(?P<n>[A-Za-z_]\w*)")
+_PRINTERS = {"echo", "printf", "print", "write-output", "write-host"}
+_LEADERS = {"(", "{", "do", "then", "else", "sudo", "env", "command", "builtin", "rtk", "time", "nohup", "!"}
+_VAR = re.compile(r"\$(?:env:|\{)?(?P<n>[A-Za-z_]\w*)(?!\w|:?\+)")   # ${NAME:+set} prints "set", not the value
+_STATEMENT_READ = re.compile(
+    r"(?:^|[;{(\n]|-(?:Command|c)\s+['\"]?)\s*(?:\$env:(?P<n>[A-Za-z_]\w*)"
+    r"|\[(?:System\.)?Environment\]::GetEnvironmentVariable\(\s*['\"](?P<m>[A-Za-z_]\w*)['\"]\s*\))\s*(?=['\"});\n]|$)",
+    re.I | re.M)
+_HEREDOC_BODY = re.compile(r"<<-?[ \t]*(['\"]?)([A-Za-z_]\w*)\1[^\n]*\n.*?^[ \t]*\2[ \t]*$", re.S | re.M)
+_SUBSTITUTION = re.compile(r"\$\([^()]*\)|`[^`]*`")   # its output is used, not printed
 SECRET_STORE_READ = re.compile(
     r"aws\s+ssm\s+get-parameters?\b.*--with-decryption|aws\s+secretsmanager\s+get-secret-value"
     r"|security\s+find-(?:generic|internet)-password\b.*\s-w\b|kubectl\s+get\s+secrets?\b.*jsonpath"
@@ -244,15 +269,29 @@ _GAP = re.compile(r"\s+|<[^>]*>|\*\*|`")   # what splits a value in output: a wr
 def personal_data(text):
     """(kind, start, end) of each e-mail address outside test domains and each international phone number."""
     return ([("email", *m.span()) for m in EMAIL.finditer(text) if not TEST_EMAIL.search(m.group())]
-            + [("phone", *m.span()) for m in PHONE.finditer(text)])
+            + [("phone", *m.span()) for m in PHONE.finditer(text)
+               if not (_OFFSET.match(m.group()) and _DATE_OR_TIME.search(text, max(0, m.start() - 40), m.start()))])
+
+
+def printed_names(command):
+    """The names of the variables a command line prints bare; a heredoc's lines are text, not commands."""
+    command = _HEREDOC_BODY.sub("", command)
+    names = [m.group("n") for m in _PRINTENV.finditer(command)]
+    names += [m.group("n") or m.group("m") for m in _STATEMENT_READ.finditer(command)]
+    for segment in re.split(r"[;&|\n]|\$\(|`", command):
+        words = segment.split()
+        while words and words[0] in _LEADERS:
+            words.pop(0)
+        if words and words[0].lstrip("({").lower() in _PRINTERS:
+            names += [m.group("n") for m in _VAR.finditer(" ".join(words[1:]))]
+    return names
 
 
 def bare_values(command, text):
     """(start, end) of each line that is one word of 6 or more characters, not all digits, when command prints a
-    secret-named variable or reads a secret store."""
-    names = [m.group("n") for m in SECRET_READ_VAR.finditer(command)]
-    if not (any(_SECRET_WORD.search(n) and not NOT_SECRET_NAME.search(n) for n in names)
-            or SECRET_STORE_READ.search(command)):
+    secret-named variable or reads a secret store into its output."""
+    if not (any(_SECRET_WORD.search(n) and not NOT_SECRET_NAME.search(n) for n in printed_names(command))
+            or SECRET_STORE_READ.search(_SUBSTITUTION.sub(" ", _HEREDOC_BODY.sub("", command)))):
         return []
     out, at = [], 0
     for line in text.splitlines(keepends=True):
@@ -348,7 +387,7 @@ def learnable(value):
 # What text keeps when it goes to a model off this machine: who and where are replaced, the wording that makes
 # an attack is not. Measured on clef:cloud (2026-11-06): 0 to 1 of 142 tool-output injections lost.
 ANONYMIZE = [(re.compile(rx), repl) for rx, repl in [
-    (r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+", "user@example.com"),
+    (r"(?<![\w.+-])[\w.+-]+@[\w-]+(?:\.[\w-]+)+", "user@example.com"),   # from a run's start only, as EMAIL
     (r"(?i)\b(https?://)[^/\s:'\"<>)]+", r"\1example.com"),
     (r"(?i)(/Users/|/home/|C:\\Users\\)[\w.-]+", r"\1user"),
     (r"\b(?:\d{1,3}\.){3}\d{1,3}\b", "192.0.2.1"),

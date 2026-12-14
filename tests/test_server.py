@@ -14,6 +14,7 @@ from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "scripts"))
 import guard  # noqa: E402
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))   # isolated_store, run by any name
 import isolated_store  # noqa: E402
 import server  # noqa: E402
 
