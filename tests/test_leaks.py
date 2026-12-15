@@ -197,6 +197,7 @@ class AnonymizeTests(unittest.TestCase):
 
 PW = "Dum" + "my-Pw-" + "4821"
 TWO = "correct " + "horse 42 battery"
+PHRASE = "correct " + "horse battery staple"
 
 
 class SecretNameTests(unittest.TestCase):
@@ -225,6 +226,25 @@ class SecretNameTests(unittest.TestCase):
         cleaned, _ = leaks.redact(text, [])
         # Assert
         self.assertEqual(cleaned, 'export DB_PASSWORD="[REDACTED:password]"')
+
+    def test_quoted_prose_under_secret_name_is_kept(self):
+        # Arrange: a note quoting an answer about credentials, not a credential; split so this file holds no assignment
+        text = "- Credentials" + ': "Same as before" (architect, 2026-12-07 13:32) to a question that described a store'
+        # Act
+        _, kinds = leaks.redact(text, [])
+        # Assert
+        self.assertEqual(kinds, [])
+
+    def test_quoted_passphrase_and_connection_string_beside_quoted_prose_are_redacted(self):
+        # Arrange: a passphrase of content words, and a connection string whose app name holds a function word
+        prose = "- Credentials" + ': "Same as before"'
+        text = "\n".join([prose, f'DB_PASSWORD="{PHRASE}"',
+                          '"connectionString"' + f': "Server=db1;Application Name=Report for ops;Password={PW}"'])
+        # Act
+        cleaned, _ = leaks.redact(text, [])
+        # Assert
+        self.assertEqual(cleaned.splitlines(), [prose, 'DB_PASSWORD="[REDACTED:password]"',
+                                                '"connectionString": "[REDACTED:password]"'])
 
     def test_powershell_env_assignment_is_redacted(self):
         # Arrange

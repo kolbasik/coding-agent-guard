@@ -34,8 +34,9 @@ It never checks your own prompts.
   `Get-ChildItem env:`, an XML `key`/`name` and `value` pair or element, and a
   `--password value` flag. A name that only refers to a secret (`SECRET_ID`,
   `TOKEN_FILE`, `NextToken`, `input_tokens`, `PublicKeyToken`), and a path, a
-  plain URL or a code expression under a secret's name, are left alone. A
-  value ends at its line's end, real or JSON-escaped (`\n`): an empty
+  plain URL, a code expression or quoted prose (several words, one of them a
+  word such as as, the, to or not, and no `=`) under a secret's name, are left
+  alone. A value ends at its line's end, real or JSON-escaped (`\n`): an empty
   `api_key=` redacts nothing on the next line.
 - **Secret tables:** in a Markdown or Confluence pipe table, also one inside a
   JSON string, each one-word cell of a column whose header names a secret by

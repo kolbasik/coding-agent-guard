@@ -71,10 +71,21 @@ NOT_SECRET_NAME = re.compile(
 # Under a secret's name, a file path or a plain URL is where the secret is, not the secret; and a code expression
 # (a call, a generic type, an indexer: Settings.Get(...), CancellationToken<T>, config[...]) is not a value.
 NOT_SECRET_VALUE = re.compile(r"^(?:/|~/|\.{1,2}/|[A-Za-z]:\\|https?://[^@\s]*$|[A-Za-z_][A-Za-z_.]*[(<\[])")
+# A quoted value of several words with an English function word among them is prose about a secret ("Same as before",
+# "not used"), not the secret; a passphrase of content words (correct horse battery staple) is still one, and so is a
+# value holding = (a connection string). shortcut: a passphrase that happens to hold one of these words gets through;
+# drop a word from the list if real data shows one.
+FUNCTION_WORDS = frozenset("a an the as to of and or nor is are was were be been am for in on at with by from not no "
+                           "this that these those it its into onto than then if so but via per".split())
+
+
+def _prose(value):
+    words = [w.strip(".,;:!?()[]\"'").lower() for w in value.split()]
+    return len(words) > 1 and "=" not in value and any(w in FUNCTION_WORDS for w in words)
 
 
 def kept(m, kind):
-    """True when a match is not a secret after all: a placeholder, or a secret-named key holding a reference."""
+    """True when a match is not a secret after all: a placeholder, prose, or a secret-named key holding a reference."""
     if kind not in GENERIC:
         return False
     value = m.group("v")
@@ -85,7 +96,7 @@ def kept(m, kind):
         value = value[:value.index("`")]
         if len(value) < 6:
             return True
-    if PLACEHOLDER.search(value):
+    if PLACEHOLDER.search(value) or _prose(value):
         return True
     name = m.groupdict().get("n")
     return bool(name) and bool(NOT_SECRET_NAME.search(name) or NOT_SECRET_VALUE.search(value))
