@@ -317,6 +317,23 @@ class SecretNameTests(unittest.TestCase):
         # Assert
         self.assertEqual(kinds, [])
 
+    def test_short_value_in_markdown_code_span_is_kept(self):
+        # Arrange: a note quoting a CI result key; the span's closing backtick and the colon after it are no value.
+        # Split so this file holds no assignment.
+        text = "the job ends with `e2e_would_pass" + ": true`: quarantine was off, and `api_key" + ": none`."
+        # Act
+        _, kinds = leaks.redact(text, [])
+        # Assert
+        self.assertEqual(kinds, [])
+
+    def test_password_in_markdown_code_span_is_redacted(self):
+        # Arrange
+        text = f"set `DB_PASSWORD={PW}` first"
+        # Act
+        cleaned, kinds = leaks.redact(text, [])
+        # Assert
+        self.assertEqual((cleaned, kinds), ("set `DB_PASSWORD=[REDACTED:password] first", ["password"]))
+
     def test_transcript_scrub_finds_what_redact_finds(self):
         # Arrange
         text = f"SECRET_ID=prod/db-1 APP_REPORTSERVER_PASSWORD={PW}"

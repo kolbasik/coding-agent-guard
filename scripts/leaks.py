@@ -78,6 +78,13 @@ def kept(m, kind):
     if kind not in GENERIC:
         return False
     value = m.group("v")
+    at = m.start("n") if "n" in m.re.groupindex else -1
+    # A key quoted in a Markdown code span: the span's closing backtick ends the value, as no backtick can be part of
+    # it, and the backtick and punctuation after it no longer lift a flag such as true past the 6-character minimum.
+    if at > 0 and m.string[at - 1] == "`" and "`" in value:
+        value = value[:value.index("`")]
+        if len(value) < 6:
+            return True
     if PLACEHOLDER.search(value):
         return True
     name = m.groupdict().get("n")
