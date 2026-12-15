@@ -1,12 +1,13 @@
 """Injection-scoring server: keeps classifiers loaded so each hook call costs milliseconds, not a model load.
 
-  python server.py --model DIR [--model DIR ...] [--host 127.0.0.1] [--port 8765]
+  python server.py [--model DIR ...] [--secret-judge-model FILE.gguf] [--host 127.0.0.1] [--port 8765]
                    [--confirm OLLAYA_MODEL ...] [--ollama clef:cloud [--anonymize TERM ...]] [--claude-model claude-sonnet-5 --claude-bin PATH]
                    [--codex-model MODEL --codex-bin PATH] [--chat-model MODEL --chat-url URL]
                    [--agy-model gemini-3.8-flash-low --agy-bin PATH]
                    [--judge-url http://127.0.0.1:11434/v1 --judge-model NAME]
 
   POST /score  {"text": "...", "agent": "claude|codex"}  ->  {"scores": {"<model>": 0.97, ...}, "ms": 41}
+  POST /secret {"items": [{"key", "value", "context"}]}   ->  {"cleared": [true, false, ...], "ms": 140}
   GET  /health                  ->  {"models": [...], "judge": "<model or null>"}
 
 Run it where the memory is (another machine on your network is fine) and point
@@ -21,7 +22,9 @@ Claude's place with any model behind an OpenAI-compatible endpoint, such as gemm
 on Ollama (score "chat"). --agy-model takes Claude's place with a locked-down Antigravity
 CLI (`agy`) run, such as gemini-3.8-flash-low (score "agy"). --ollama scores every text with a
 decision model on Ollama, such as clef:cloud, that flags like a classifier; it reads the text anonymized
-(leaks.anonymize), since a :cloud model runs off this machine.
+(leaks.anonymize), since a :cloud model runs off this machine. --secret-judge-model loads a GGUF file into this
+process (secret_judge.py) to clear secret-shaped matches that are prose; the guard asks it only when this server runs
+on its own machine.
 """
 import argparse
 import hmac
@@ -248,6 +251,7 @@ def judge(url, model, text, timeout):
 
 
 def build_server(args, models, confirmers=(), screens=(), deciders=()):
+    secret_judge = args.secret_judge   # a SecretJudge or None
     lock = threading.Lock()   # ponytail: one scoring at a time; per-model sessions if several users share it
     pool = ThreadPoolExecutor(8)   # decision models' calls, which are network-bound
     token = os.environ.get("CODING_AGENT_GUARD_TOKEN", "")
@@ -272,10 +276,29 @@ def build_server(args, models, confirmers=(), screens=(), deciders=()):
                              "screen": [s.name for s in screens], "ollama": [d.name for d in deciders],
                              "claude": args.claude_model,
                              "codex": args.codex_model, "chat": args.chat_model, "agy": args.agy_model,
-                             "judge": args.judge_model})
+                             "judge": args.judge_model,
+                             "secret_judge": secret_judge and {"model": secret_judge.name, "below": secret_judge.below}})
+
+        def _secret(self, raw):
+            """Which of the candidate secrets the local judge clears; the guard sends them only to a server on its
+            own machine."""
+            if not secret_judge:
+                return self._send(404, {"error": "no secret judge"})
+            try:
+                items = json.loads(raw)["items"]
+                if not all(isinstance(i.get(k), str) for i in items for k in ("key", "value", "context")):
+                    raise TypeError
+            except (ValueError, KeyError, TypeError, AttributeError):
+                return self._send(400, {"error": 'expected {"items": [{"key", "value", "context"}]}'})
+            started = time.perf_counter()
+            try:
+                cleared = secret_judge.clear(items)
+            except Exception as e:
+                return self._send(500, {"error": type(e).__name__})   # never the items
+            self._send(200, {"cleared": cleared, "ms": round(1e3 * (time.perf_counter() - started))})
 
         def do_POST(self):
-            if self.path != "/score":
+            if self.path not in ("/score", "/secret"):
                 return self._send(404, {"error": "not found"})
             length = int(self.headers.get("Content-Length") or 0)
             if length > MAX_BODY:
@@ -285,6 +308,8 @@ def build_server(args, models, confirmers=(), screens=(), deciders=()):
             raw = self.rfile.read(length)
             if not self._authorized():
                 return self._send(401, {"error": "bad token"})
+            if self.path == "/secret":
+                return self._secret(raw)
             try:
                 body = json.loads(raw)
                 text = body["text"]
@@ -309,7 +334,7 @@ def build_server(args, models, confirmers=(), screens=(), deciders=()):
             with lock:
                 scores = {m.name: round(m.score(text), 4) for m in models}
                 # Read under the lock: the next request overwrites a classifier's span.
-                span = getattr(max(models, key=lambda m: scores[m.name]), "span", None)
+                span = getattr(max(models, key=lambda m: scores[m.name]), "span", None) if models else None
             if deciders and not pending:
                 pending = ask_deciders(judge_window(text, span))
             def run_screens():
@@ -363,7 +388,7 @@ def build_server(args, models, confirmers=(), screens=(), deciders=()):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--model", action="append", required=True, help="ONNX model directory; repeat for several")
+    ap.add_argument("--model", action="append", default=[], help="ONNX model directory; repeat for several")
     ap.add_argument("--host", default="127.0.0.1", help="address to listen on; the LAN or VM-facing one to share it")
     ap.add_argument("--port", type=int, default=8765)
     ap.add_argument("--confirm", action="append", default=[],
@@ -412,7 +437,13 @@ def main():
     ap.add_argument("--judge-timeout", type=float, default=20)
     ap.add_argument("--judge-above", type=float, default=0.0,
                     help="ask the judge only when a classifier scores at least this; 0 asks every time")
+    ap.add_argument("--secret-judge-model", help="GGUF file on this machine that clears secret-shaped prose, e.g. "
+                                                 "Qwen3.5-4B-Q4_K_M.gguf; needs llama-cpp-python")
+    ap.add_argument("--secret-judge-below", type=float, default=0.25,
+                    help="clear a value only when the secret judge's yes is below this; 0.25 measured on Qwen3.5-4B")
     args = ap.parse_args()
+    if not args.model and not args.secret_judge_model:
+        ap.error("give --model, --secret-judge-model or both")
     if bool(args.judge_url) != bool(args.judge_model):
         ap.error("--judge-url and --judge-model go together")
     if sum(map(bool, (args.claude_model, args.chat_model, args.agy_model))) > 1:
@@ -426,8 +457,16 @@ def main():
     args.claude_config = os.path.join(cache, "judge-config")
     args.codex_cwd = os.path.join(cache, "codex-judge", "cwd")
     args.agy_dir = os.path.join(cache, "agy-judge")
-    from classifier import Classifier   # onnxruntime is only needed to actually serve
+    args.secret_judge = None
+    if args.secret_judge_model:
+        from secret_judge import SecretJudge
+        try:
+            args.secret_judge = SecretJudge(args.secret_judge_model, args.secret_judge_below)
+        except ValueError as e:   # not a local .gguf file
+            ap.error(str(e))
     from decision import Ollama, Ollaya
+    if args.model:
+        from classifier import Classifier   # onnxruntime is only needed to actually serve
     models = [Classifier(d) for d in args.model]
     confirmers = [Ollaya(m, args.ollaya_url, timeout=10, warm=False) for m in args.confirm]
     screens = [Ollaya(m, args.ollaya_url, timeout=10, warm=False) for m in args.screen]
@@ -448,7 +487,8 @@ def main():
           f"{' + codex ' + args.codex_model if args.codex_model else ''}"
           f"{' + chat ' + args.chat_model if args.chat_model else ''}"
           f"{' + agy ' + args.agy_model if args.agy_model else ''}"
-          f"{' + judge ' + args.judge_model if args.judge_url else ''}", flush=True)
+          f"{' + judge ' + args.judge_model if args.judge_url else ''}"
+          f"{' + secret judge ' + args.secret_judge.name if args.secret_judge else ''}", flush=True)
     server.serve_forever()
 
 

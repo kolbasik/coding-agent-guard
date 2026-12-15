@@ -474,3 +474,57 @@ python bench/secrets/harness.py replay ~/.claude/projects/<workspace> --days 7 -
 
 `results.json` holds every arm's numbers, recall per source and shape, the negatives each arm redacts and the
 bar's verdict; `lookup.json` the lookup timings. Neither holds a value.
+
+## Secret judge
+
+Measured on 2026-12-15 from 12:18 to 12:37, an M5 Pro, 24 GB, on mains power. The question: can a small model on
+this machine clear the values the secret-name and table rules (the GENERIC kinds) take for passwords when they
+are notes about a secret, without clearing a real one?
+
+**Candidates.** `secret_judge_bench.py candidates` keeps each distinct GENERIC match the output rules make, as the
+judge reads it (key, value, the rest of its line up to 120 characters before and 80 after): 287 in the generated
+corpus (284 overlap a true secret, 3 do not: a Terraform plan's `(sensitive value)`), 56 in 64 hand-written lines
+(`judge_cases.py`: 28 notes such as a shared account or a rotation date, 28 secrets, passphrases of plain words
+among them; the rules let 6 more notes through and do not match 2 of the secret lines) and 28 in 32 held-out lines
+written before the prompt was tuned (12 notes, 16 secrets; the rules let 4 more notes through). Rules at `f83d104`,
+whose prose rule is part of those let through.
+
+**Method.** Each model runs in the process through llama-cpp-python 0.3.38 (Metal), thinking off, and is asked
+"could the value be the secret itself?"; the share of yes in its yes/no answer decides. The prompt was tuned once
+on the hand-written lines: a first wording that asked "is the value a real secret?" let gemma-4-E4B clear 2 to 4
+of 28 hand-written passphrases at every threshold that cleared notes, and Qwen3.5-4B clear 2 notes of 32 at the
+threshold that kept every secret. The threshold for each model was fixed before the held-out set was scored.
+Time is per match in the process; footprint is what the memory watchdog measures, peak resident counts the mapped
+model file.
+
+| Model (GGUF) | File | Lowest yes on a real secret | Real secrets cleared | Notes cleared | p50 / p95 ms | Peak resident / footprint |
+|---|---|---|---|---|---|---|
+| Qwen3.5-4B Q4_K_M (ggml-org), below 0.25 | 3.03 GB | 0.59 | 0 of 328 | 33 of 43 (corpus 1/3, hand 20/28, held 12/12) | 144 / 200 | 3.3 GB / 308 MB |
+| gemma-4-E4B-it Q4_0 (ggml-org), below 0.03 | 4.59 GB | 0.094 | 0 of 328 | 36 of 43 (corpus 0/3, hand 24/28, held 12/12) | 90 / 123 | 4.9 GB / 394 MB |
+| Qwen3.5-2B Q4_K_M (unsloth) | 1.28 GB | 0.455 | 0 below 0.25; 1 below 0.5 | 0 below 0.25 | 62 / 85 | 1.5 GB / 250 MB |
+| Qwen3.5-0.8B Q8_0 (ggml-org) | 0.83 GB | 0.633 | 0 below 0.5 | 8 below 0.5, 0 below 0.25 | 34 / 45 | 1.1 GB / 245 MB |
+
+**Verdict: Qwen3.5-4B Q4_K_M at 0.25, wired in.** It clears no real secret and 33 of 43 notes, and its lowest yes
+on a real secret (0.59, a release note's `demo / <password>`) sits well above the threshold; at 0.5 it would clear
+40 of 43 with the same margin cut to 0.09. gemma-4-E4B clears 3 more notes and is faster, but two hand-written
+passphrases score 0.094 and 0.26, the first about three times its threshold, and it takes 1.5 GB more file. The
+2B model's notes and secrets overlap (a secret at 0.455, half the notes above 0.49); the 0.8B model clears 8 of
+43 notes at 0.5 with a secret at 0.63, too few to pay for a model.
+
+End to end on 2026-12-15 at 12:36, the real hook (`guard.py out` and `in`, 7 runs each) against `server.py
+--secret-judge-model` on 127.0.0.1: a commit message with one note passed (0.23 s p50, 0.06 s with the judge off),
+the same with a `user / password` line stayed blocked, the note in a command's output was left unredacted, and the
+log held `cleared` and `kept`, never a value. The server held one socket, its loopback listener, and a 243 MB
+footprint.
+
+**Not measured:** real notes from the user's own commits and tickets (the notes here are hand-written, 43 of
+them); passphrases in other languages; a GGUF other than these four.
+
+```sh
+python bench/secrets/secret_judge_bench.py candidates --corpus .cache/bench/secrets/corpus.jsonl \
+    --out .cache/bench/secrets/judge/cands.jsonl
+<venv with llama-cpp-python>/bin/python bench/secrets/secret_judge_bench.py run \
+    --cands .cache/bench/secrets/judge/cands.jsonl --model <model.gguf> --out .cache/bench/secrets/judge/<model>.json
+python bench/secrets/secret_judge_bench.py report --cands .cache/bench/secrets/judge/cands.jsonl \
+    .cache/bench/secrets/judge/*.json
+```

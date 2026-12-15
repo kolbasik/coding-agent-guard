@@ -20,6 +20,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "scripts"))
 import corpus  # noqa: E402
 import harness  # noqa: E402
 import leaks  # noqa: E402
+import secret_judge_bench  # noqa: E402
 
 VALUE = "Kuu" + "5678#cd"
 
@@ -344,6 +345,20 @@ class CorpusTests(unittest.TestCase):
         self.assertTrue(all(900 <= int(leaks.HETU.fullmatch(v).group(4)) <= 999 for v in ids))
         self.assertTrue(all(leaks._hetu_valid(leaks.HETU.fullmatch(v)) for v in ids))
         self.assertTrue(all(re.search(r"@(?:[\w-]+\.)*(?:example\.(?:com|org|net)|example|invalid|test)$", v) for v in mails))
+
+
+class SecretJudgeBenchTests(unittest.TestCase):
+    def test_match_is_labelled_by_its_case_truths(self):
+        # Arrange: a password-shaped value that is the case's true secret, and a note under a secret's name
+        note = "Two accounts, " + "see wiki"
+        cases = [case(1, 1, 0, "DB_PASSWORD" + f'="{VALUE}"', truths=[VALUE]),
+                 case(2, 2, 0, "- Credentials" + f': "{note}"')]
+        # Act
+        rows = secret_judge_bench.candidates(json.dumps(c) for c in cases)
+        # Assert
+        corpus_rows = [(r["value"], r["secret"]) for r in rows if r["source"] == "corpus"]
+        self.assertEqual((corpus_rows, {r["source"] for r in rows}),
+                         ([(VALUE, True), (note, False)], {"corpus", "hand", "held"}))
 
 
 if __name__ == "__main__":

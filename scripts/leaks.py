@@ -148,7 +148,7 @@ def _secret_in(cell, offset):
 
 
 def table_secrets(text):
-    """(start, end) of each value a pipe table files under a secret's name: every cell of a column whose header
+    """(start, end, name) of each value a pipe table files under a secret's name: every cell of a column whose header
     names a secret, down to the table's end, and the value of a two-cell `| Password | value |` row."""
     if "|" not in text:
         return []
@@ -157,7 +157,7 @@ def table_secrets(text):
         lines.append((at, text[at:m.start()]))
         at = m.end()
     lines.append((at, text[at:]))
-    cells, i = [], 0   # (offset, text) of each cell under a secret's name
+    cells, i = [], 0   # (offset, text, name) of each cell under a secret's name
     while i < len(lines):
         start, line = lines[i]
         i += 1
@@ -173,10 +173,12 @@ def table_secrets(text):
                 row_start, row = lines[i]
                 i += 1
                 row_cells = _cells(row, pipe)
-                cells += [(row_start + row_cells[k][0], row_cells[k][1]) for k in columns if k < len(row_cells)]
+                cells += [(row_start + row_cells[k][0], row_cells[k][1], head[k][1]) for k in columns
+                          if k < len(row_cells)]
         elif line.lstrip().startswith("|") and len(head) == 2 and _names_secret(head[0][1]):
-            cells.append((start + head[1][0], head[1][1]))
-    return [span for span in (_secret_in(cell, offset) for offset, cell in cells) if span]
+            cells.append((start + head[1][0], head[1][1], head[0][1]))
+    return [(*span, name.strip()) for span, name in ((_secret_in(cell, offset), name) for offset, cell, name in cells)
+            if span]
 
 
 HETU = re.compile(r"\b(\d{2})(\d{2})(\d{2})[-+A-FU-Y](\d{3})([0-9A-FHJ-NPR-Y])\b")
@@ -196,9 +198,23 @@ def _hetu_valid(m):
     return 1 <= int(dd) <= 31 and 1 <= int(mm) <= 12 and HETU_CHECK[int(dd + mm + yy + n) % 31] == check
 
 
-def redact(text, known, patterns=DEFAULT, values=None):
+# What a secret judge reads around a match: the rest of its line, this many characters before and after at most.
+JUDGE_BEFORE, JUDGE_AFTER = 120, 80
+
+
+def judge_item(kind, text, start, end, name):
+    """A GENERIC match as a secret judge reads it: the key's name, the value and a short window of its line."""
+    line_start = text.rfind("\n", 0, start) + 1
+    line_end = text.find("\n", end)
+    line_end = len(text) if line_end < 0 else line_end
+    return {"kind": kind, "key": name or "", "value": text[start:end],
+            "context": text[max(line_start, start - JUDGE_BEFORE):min(line_end, end + JUDGE_AFTER)]}
+
+
+def redact(text, known, patterns=DEFAULT, values=None, candidates=None, cleared=()):
     """Return (text, kinds) with known secret values, secret-shaped values and personal IDs replaced. values, when
-    given, gets each value replaced."""
+    given, gets each value replaced. candidates, when given, gets a judge_item for each GENERIC match, the only
+    kind a secret judge may clear; a GENERIC value in cleared is left as it is."""
     kinds, values = [], [] if values is None else values
     for value in known:
         if value in text:
@@ -213,6 +229,11 @@ def redact(text, known, patterns=DEFAULT, values=None):
             return f"[REDACTED:{kind}]"
         if kept(m, kind):
             return m.group(0)
+        if kind in GENERIC:
+            if m.group("v") in cleared:
+                return m.group(0)
+            if candidates is not None:
+                candidates.append(judge_item(kind, m.string, m.start("v"), m.end("v"), m.groupdict().get("n")))
         kinds.append(kind)
         values.append(m.group("v"))
         start, end = m.start("v") - m.start(), m.end("v") - m.start()
@@ -220,7 +241,11 @@ def redact(text, known, patterns=DEFAULT, values=None):
 
     for kind, rx in patterns:
         text = rx.sub(lambda m, k=kind: pattern(m, k), text)
-    for start, end in reversed(table_secrets(text)):
+    for start, end, name in reversed(table_secrets(text)):
+        if text[start:end] in cleared:
+            continue
+        if candidates is not None:
+            candidates.append(judge_item("password", text, start, end, name))
         kinds.append("password")
         values.append(text[start:end])
         text = text[:start] + "[REDACTED:password]" + text[end:]
@@ -372,15 +397,16 @@ def _replace(text, spans, kinds, values):
     return text
 
 
-def redact_output(text, known, patterns, command="", values=None):
+def redact_output(text, known, patterns, command="", values=None, candidates=None, cleared=()):
     """redact() for what a tool printed, with patterns holding OUTPUT_PATTERNS too: known values also URL-encoded,
     JSON-escaped, HTML-escaped, base64 or split by whitespace or markup; the lines a command that prints a secret
-    prints bare; e-mail addresses outside test domains and international phone numbers."""
+    prints bare; e-mail addresses outside test domains and international phone numbers. candidates and cleared
+    as for redact()."""
     kinds, values = [], [] if values is None else values
     known = tuple(known)
     found = [o for form in known_forms(known) for o in _occurrences(text, form)] + split_known(text, known)
     text = _replace(text, [("known-secret", a, b) for a, b in found], kinds, values)
-    text, more = redact(text, [], patterns, values)
+    text, more = redact(text, [], patterns, values, candidates, cleared)
     kinds += more
     text = _replace(text, [("printed-secret", a, b) for a, b in bare_values(command, text)], kinds, values)
     return _replace(text, personal_data(text), kinds, values), kinds

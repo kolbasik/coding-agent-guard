@@ -100,6 +100,9 @@ DEFAULTS = {
     "classifier_threshold": 0.9,
     "classifier_timeout": 5,
     "classifier_token_env": "CODING_AGENT_GUARD_TOKEN",
+    # Ask the scoring server's local secret judge (--secret-judge-model) about each password-shaped match before it
+    # is blocked or redacted; only a server on this machine is asked.
+    "secret_judge": False,
     # Check outside output and outgoing text for instruction-like text (patterns and the scoring server); false skips
     # both, and secrets, credential files and command rules are checked as before.
     "injection_checks": True,
@@ -436,6 +439,8 @@ def build_rules(cfg, known):
                                    timeout=cfg["classifier_timeout"],
                                    token=os.environ.get(cfg["classifier_token_env"], ""), scores=None, error=None,
                                    server_ms=None, agent="claude"),
+        secret_judge=bool(cfg["secret_judge"]),
+        secret_verdict=None,   # what the secret judge said about this call, for the log: cleared, kept, unavailable
         events=[],   # what the handlers found, for the log and the notification
         call={},     # what every call was: direction, outside or not, the text's fingerprint
         sample_text=None,   # the redacted outside text, kept only for samples_file, never logged
@@ -492,9 +497,50 @@ def strings(value):
     return found
 
 
-def scan(text, rules):
+def scan(text, rules, candidates=None, cleared=()):
     """Kinds of secret in text, looking through invisible characters that could split one."""
-    return leaks.redact(injection.strip_invisible(text), rules.known, rules.patterns)[1]
+    return leaks.redact(injection.strip_invisible(text), rules.known, rules.patterns, None, candidates, cleared)[1]
+
+
+SECRET_JUDGE_TIMEOUT = 2.5   # seconds for every match of a call; the judge takes about 0.15 s a match
+
+
+def judged(candidates, rules):
+    """The password-shaped values the scoring server's local secret judge cleared, each wherever it was matched.
+
+    Empty, so every match is blocked or redacted as before, when the judge is off, the server is not on this machine,
+    or the judge fails, is slow or keeps the value. Only the matches go: the key's name, the value and a short window.
+    """
+    if not candidates or not rules.secret_judge:
+        return set()
+    import ipaddress
+    import urllib.parse
+    import urllib.request
+    host = urllib.parse.urlsplit(rules.classifier.url).hostname or ""
+    try:
+        local = host == "localhost" or ipaddress.ip_address(host).is_loopback
+    except ValueError:   # a host name, or no URL
+        local = False
+    rules.secret_verdict = "unavailable"
+    if not local:
+        sys.stderr.write("coding-agent-guard: secret_judge asks only a classifier_url on this machine (127.0.0.1)\n")
+        return set()
+    items = list(dict.fromkeys((c["key"], c["value"], c["context"]) for c in candidates))
+    headers = {"Content-Type": "application/json"}
+    if rules.classifier.token:
+        headers["Authorization"] = f"Bearer {rules.classifier.token}"
+    body = json.dumps({"items": [{"key": k, "value": v, "context": c} for k, v, c in items]}).encode()
+    req = urllib.request.Request(rules.classifier.url.rstrip("/") + "/secret", body, headers)
+    try:
+        with urllib.request.urlopen(req, timeout=SECRET_JUDGE_TIMEOUT) as r:
+            verdicts = dict(zip(items, json.load(r)["cleared"]))
+    except Exception as e:
+        sys.stderr.write(f"coding-agent-guard: secret judge unavailable ({type(e).__name__}); matches stay\n")
+        return set()
+    kept = {c["value"] for c in candidates if verdicts.get((c["key"], c["value"], c["context"])) is not True}
+    cleared = {c["value"] for c in candidates} - kept
+    rules.secret_verdict = "cleared" if cleared else "kept"
+    return cleared
 
 
 def _unique(items):
@@ -702,19 +748,26 @@ def on_output(event, rules):
         response = read_content(response) if check or rewrite_read else None
         if response is None:
             return None
-    kinds, hits, values = [], [], []
+    kinds, hits, values, candidates, cleared = [], [], [], [], set()
     known = rules.known + learned + file_values
 
     def fn(s):
         if check:
             hits.extend(injection.hits(rules.trusted_lines.sub("", s)))
-        cleaned, found = leaks.redact_output(injection.strip_invisible(s), known, rules.output_patterns, command, values)
+        cleaned, found = leaks.redact_output(injection.strip_invisible(s), known, rules.output_patterns, command, values,
+                                             candidates, cleared)
         kinds.extend(found)
         return cleaned
 
     output = ({k: response[k] for k in REPL_OUTPUT if k in response} if tool == "REPL" and isinstance(response, dict)
               else response)
     redacted = walk(output, fn)   # for a Read left as it is, only what the scoring server and the log get
+    if not read or rewrite_read:   # a Read left as it is shows the file whatever the judge says
+        cleared.update(judged(candidates, rules))
+    if cleared:   # once more, leaving what the secret judge cleared
+        for found in (kinds, hits, values):
+            found.clear()
+        redacted = walk(output, fn)
     updated = {**response, **redacted} if output is not response else redacted
     if read and not rewrite_read:
         kinds, values = [], []   # the model saw the file as it is, so there is no redaction to tell it about
@@ -1054,11 +1107,14 @@ def on_input(event, rules):
     files = attached_files(tool, data, command, cwd) if outbound else []
     diffs = git_texts(command, cwd, warnings) if outbound and tool in SHELLS else []
 
-    blocked = []
-    for text in strings(data) + files + diffs:
-        found = scan(text, rules)
+    blocked, texts, candidates = [], strings(data) + files + diffs, []
+    found = [scan(text, rules, candidates if outbound else None) for text in texts]
+    cleared = judged(candidates, rules)
+    if cleared:   # once more, letting through what the secret judge cleared
+        found = [scan(text, rules, cleared=cleared) for text in texts]
+    for kinds in found:
         # A local command only leaks a value known to be secret; shape patterns there are too noisy.
-        blocked += found if outbound else [k for k in found if k == "known-secret"]
+        blocked += kinds if outbound else [k for k in kinds if k == "known-secret"]
     if blocked:
         rules.events.append({"direction": "out", "blocked": _unique(blocked)})
         return _deny(f"coding-agent-guard: blocked, this call would send {', '.join(_unique(blocked))} off the machine. "
@@ -1206,6 +1262,8 @@ def finish(event, rules, cfg, result, hook_ms=None):
             record[key] = value
     for finding in rules.events:   # at most one per call
         record.update({k: v for k, v in finding.items() if v not in (None, [], "")})
+    if rules.secret_verdict:
+        record["secret_judge"] = rules.secret_verdict
     # Kept under its old name so earlier log lines still count; true for the Codex, agy and chat judges too.
     record["claude_asked"] = bool(c.scores) and any(k in c.scores for k in ("claude", "claude_error", "codex", "codex_error",
                                                                              "agy", "agy_error", "chat", "chat_error"))

@@ -599,5 +599,57 @@ class OutputRuleTests(unittest.TestCase):
                                                 ("email", "jane.doe@" + "mail.invalid")]))
 
 
+NOTE = "Shared " + "account"   # prose a secret judge may clear: two content words, so the prose rule keeps it
+
+
+class SecretJudgeHookTests(unittest.TestCase):
+    """What redact offers a secret judge, and what it lets through once the judge cleared it."""
+
+    def test_only_password_shaped_match_is_offered(self):
+        # Arrange: an exact-format token, a known value and a secret-named key with prose, on one line
+        text = f"aws {AWS} known {KNOWN} - Credentials" + f': "{NOTE}" (lead)'
+        candidates = []
+        # Act
+        leaks.redact(text, [KNOWN], candidates=candidates)
+        # Assert
+        self.assertEqual([(c["kind"], c["key"], c["value"]) for c in candidates], [("password", "Credentials", NOTE)])
+
+    def test_judge_reads_the_match_line_only_and_no_unredacted_token(self):
+        # Arrange
+        text = "first line\n" + "x" * 300 + f" {AWS} Credentials" + f': "{NOTE}" ' + "y" * 300 + "\nlast line"
+        candidates = []
+        # Act
+        leaks.redact(text, [], candidates=candidates)
+        # Assert
+        context = candidates[0]["context"]
+        self.assertEqual((len(context) <= leaks.JUDGE_BEFORE + len(NOTE) + leaks.JUDGE_AFTER, "line" in context,
+                          AWS in context, "[REDACTED:aws-key-id]" in context), (True, False, False, True))
+
+    def test_table_cell_is_offered_with_its_column_name(self):
+        # Arrange
+        candidates = []
+        # Act
+        leaks.redact(TABLE, [], candidates=candidates)
+        # Assert
+        self.assertEqual([(c["key"], c["value"]) for c in candidates], [("Password", CELL)])
+
+    def test_cleared_value_is_left_and_another_still_redacted(self):
+        # Arrange
+        text = "- Credentials" + f': "{NOTE}"\n- Password' + f': "{FAKE}"\n' + TABLE
+        # Act
+        cleaned, kinds = leaks.redact(text, [], cleared={NOTE, CELL})
+        # Assert
+        self.assertEqual((NOTE in cleaned, CELL in cleaned, FAKE in cleaned, kinds), (True, True, False, ["password"]))
+
+    def test_cleared_set_never_lets_exact_format_token_or_known_value_through(self):
+        # Arrange
+        text = f"key {AWS} and {KNOWN}"
+        # Act
+        cleaned, kinds = leaks.redact_output(text, [KNOWN], OUTPUT, cleared={AWS, KNOWN})
+        # Assert
+        self.assertEqual((cleaned, sorted(kinds)), ("key [REDACTED:aws-key-id] and [REDACTED:known-secret]",
+                                                    ["aws-key-id", "known-secret"]))
+
+
 if __name__ == "__main__":
     unittest.main()

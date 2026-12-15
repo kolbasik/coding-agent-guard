@@ -37,7 +37,9 @@ It never checks your own prompts.
   plain URL, a code expression or quoted prose (several words, one of them a
   word such as as, the, to or not, and no `=`) under a secret's name, are left
   alone. A value ends at its line's end, real or JSON-escaped (`\n`): an empty
-  `api_key=` redacts nothing on the next line.
+  `api_key=` redacts nothing on the next line. With the optional
+  [secret judge](#optional-a-local-secret-judge), a local model can clear such a
+  value, or a secret table's cell, when it is a note about the secret.
 - **Secret tables:** in a Markdown or Confluence pipe table, also one inside a
   JSON string, each one-word cell of a column whose header names a secret by
   those words, down to the table's end, and the value of a two-cell
@@ -263,13 +265,14 @@ are read in that order, and every list extends the built-in one.
 | `classifier_threshold` | Score at or above which a model flags the output; default `0.9` |
 | `classifier_timeout` | Seconds to wait for the server before falling back to patterns; default `5`. Keep it at 40 or less: the output hook is stopped after 60 s, and a stopped hook drops its redactions too |
 | `classifier_token_env` | Environment variable holding the server's bearer token; default `CODING_AGENT_GUARD_TOKEN` |
+| `secret_judge` | `true` asks the scoring server's [secret judge](#optional-a-local-secret-judge) about each value a secret-name or table rule matched before blocking or redacting it, only when `classifier_url` is on this machine; default `false` |
 | `injection_checks` | `true` (default) checks outside output and outgoing text for instruction-like text, with the pattern checks and the scoring server; `false` turns both off, so no text goes to the server. Secrets, personal IDs, credential files and command rules are checked as before |
 | `log_file` | JSON Lines file with one line per checked call (relative paths resolve against the project); empty turns logging off |
 | `samples_file` | JSON Lines file keeping the redacted text of outputs flagged as injections, up to 50,000 characters each; empty (default) keeps none |
 | `notify` | `"desktop"` pops a notification for confirmed findings; `"none"` (default) only shows the line in Claude Code |
 | `transcript_scrub` | `true` (default) masks secrets found in the Claude Code transcript; `false` only finds them and logs the kinds and counts |
 
-The four `classifier_*` keys, `injection_checks`, `log_file`, `samples_file`, `notify` and `transcript_scrub` replace the default rather than extending it.
+The four `classifier_*` keys, `secret_judge`, `injection_checks`, `log_file`, `samples_file`, `notify` and `transcript_scrub` replace the default rather than extending it.
 
 **Notifications and the log.** A *confirmed* finding is a blocked secret or
 personal ID, or an injection a model flagged and the Claude judge did not clear.
@@ -677,6 +680,63 @@ two-model cascade without scoring again. A cascade is what `server.py` does with
 `--judge-above`: the first model flags alone when sure and asks the second when
 unsure. `--export-benign FILE` copies your benign text into one file for scoring
 on another machine with `--benign-file`.
+
+## Optional: a local secret judge
+
+The secret-name and secret-table rules read where a value sits, not what it
+says, so a note in a commit message, a `Credentials:` line saying "Two accounts,
+see wiki", is blocked as a password. With `secret_judge` on, the hook first asks a
+small model in the scoring server about each value those rules matched, and lets
+through what the model is sure is a note about the secret.
+
+- **Never off the machine.** The model runs inside `server.py` from a GGUF file
+  on disk, through llama-cpp-python; the server refuses a URL or an Ollama name
+  for it, and the hook asks only a `classifier_url` on this machine (`127.0.0.1`,
+  `::1`, `localhost`). Run the server here, not on the network.
+- **Only what a secret-name or table rule matched.** Exact-format tokens (AWS,
+  GitHub, JWT, private keys ...), known and learned values, personal IDs and
+  every other rule never reach the judge, and it cannot clear them. It reads the
+  key's name, the value and at most 120 characters before and 80 after it on
+  its line, never the whole call.
+- **Fails closed.** No server, no judge on it, more than 2.5 s for the call, an
+  unsure answer, a value over 200 characters or a match past the 12th in a call:
+  the value is blocked or redacted as before. The judge can only clear a match,
+  never add one.
+- **Log.** `log_file` gets `"secret_judge": "cleared"`, `"kept"` or
+  `"unavailable"` on calls that asked; never the value or the text.
+- **Cost.** About 0.15 s per match on an M5 Pro (p95 0.2 s); a call with no such
+  match costs nothing more. One commit message with one match took the hook 0.23 s
+  instead of 0.06 s. The server's footprint grows by about 250 MB; the 3 GB model
+  file is mapped, not copied.
+
+On the machine that runs the agent, in a copy of this repo:
+
+```sh
+uv venv --python 3.12 .venv && uv pip install --python .venv llama-cpp-python
+python3 scripts/fetch_model.py ggml-org/Qwen3.5-4B-GGUF models/qwen3.5-4b Qwen3.5-4B-Q4_K_M.gguf \
+    --revision 8d43d974efc48399cb58957ad49c8b26bf5a109c
+.venv/bin/python scripts/server.py --secret-judge-model models/qwen3.5-4b/Qwen3.5-4B-Q4_K_M.gguf \
+    --host 127.0.0.1 --port 8765
+```
+
+and in `~/.claude/coding-agent-guard/settings.json`:
+
+```json
+{"classifier_url": "http://127.0.0.1:8765", "secret_judge": true}
+```
+
+Add `--model` to the same server to score injections too; without it the server
+only judges secrets, and with `injection_checks: false` no other text goes to it.
+
+The model clears a value only when its yes to "could the value be the secret
+itself?" is below 0.25 (`--secret-judge-below`). Measured on 2026-12-15
+(`bench/secrets/secret_judge_bench.py`, results in
+[bench/secrets/results.md](bench/secrets/results.md#secret-judge)): Qwen3.5-4B
+Q4_K_M cleared none of 328 real secrets (284 the rules find in the generated
+corpus, 44 hand-written, passphrases among them) and 33 of 43 notes about
+secrets. gemma-4-E4B cleared 3 more notes but scored a passphrase as low as 0.094,
+and Qwen3.5-2B and 0.8B could not tell notes from secrets. Another model needs its
+own threshold, measured the same way.
 
 ## Transcript scrub
 

@@ -6,6 +6,7 @@ import os
 import sys
 import tempfile
 import threading
+import time
 import unittest
 import urllib.error
 import urllib.request
@@ -69,7 +70,8 @@ class Running:
 
     def __init__(self, token="", judge_url=None, judge_above=0.0, confirmers=(), confirm_above=0.5,
                  claude_cmd=None, claude_token_file=None, screens=(), screen_above=0.5, claude_above=0.9,
-                 codex_cmd=None, chat_url=None, agy_cmd=None, deciders=(), anonymize=(), ollama_above=0.1, screen_fallback=False):
+                 codex_cmd=None, chat_url=None, agy_cmd=None, deciders=(), anonymize=(), ollama_above=0.1,
+                 secret_judge=None, screen_fallback=False):
         self.model = FakeModel()
         self.cwd = tempfile.mkdtemp()
         args = SimpleNamespace(host="127.0.0.1", port=0, judge_url=judge_url, judge_model="fake-judge" if judge_url else None,
@@ -83,7 +85,7 @@ class Running:
                                chat_model="gemma-test" if chat_url else None, chat_url=chat_url, chat_timeout=5,
                                agy_model="gemini-test" if agy_cmd else None, agy_cmd=agy_cmd, agy_timeout=30,
                                agy_dir=os.path.join(self.cwd, "agy-judge"), anonymize=anonymize,
-                               ollama_above=ollama_above, screen_fallback=screen_fallback)
+                               ollama_above=ollama_above, secret_judge=secret_judge, screen_fallback=screen_fallback)
         with mock.patch.dict(os.environ, {"CODING_AGENT_GUARD_TOKEN": token}):
             self.server = server.build_server(args, [self.model], confirmers, screens, deciders)
         self.url = f"http://127.0.0.1:{self.server.server_address[1]}"
@@ -104,9 +106,10 @@ def post(url, text, token=None, agent=None):
         return json.load(r)
 
 
-def guard_rules(url, token=""):
+def guard_rules(url, secret_judge=False, token=""):
     cfg = guard.default_config()
     cfg["classifier_url"] = url
+    cfg["secret_judge"] = secret_judge
     with mock.patch.dict(os.environ, {"CODING_AGENT_GUARD_TOKEN": token}):
         return guard.build_rules(cfg, [])
 
@@ -838,6 +841,207 @@ class GuardClientTests(unittest.TestCase):
                 cfg = guard.load_config()
         # Assert
         self.assertEqual((cfg["classifier_url"], cfg["classifier_threshold"]), ("http://10.0.0.1:8765", 0.8))
+
+
+class FakeSecretJudge:
+    """Clears every item it is sent, or none, after an optional delay; keeps what it was sent."""
+    name = "fake-secret-judge"
+
+    def __init__(self, clear=True, delay=0.0, fail=False):
+        self.items, self.verdict, self.delay, self.fail = [], clear, delay, fail
+
+    def clear(self, items):
+        self.items += items
+        time.sleep(self.delay)
+        if self.fail:
+            raise RuntimeError("judge failed on " + items[0]["value"])
+        return [self.verdict] * len(items)
+
+
+NOTE = "Shared " + "account"   # prose under a secret's name, which the rules alone take for a passphrase
+PROSE = "- Credentials" + f': "{NOTE}" (lead, 2026-12-01)'
+
+
+def comment(body):
+    return {"tool_name": "Bash", "tool_input": {"command": f"gh pr comment 7 --body '{body}'"}}
+
+
+def denied(result):
+    return bool(result) and result["hookSpecificOutput"].get("permissionDecision") == "deny"
+
+
+def post_items(url, items):
+    req = urllib.request.Request(url + "/secret", json.dumps({"items": items}).encode(), {"Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=5) as r:
+        return json.load(r)
+
+
+class SecretJudgeServerTests(unittest.TestCase):
+    def test_secret_path_answers_with_the_judge_verdicts(self):
+        # Arrange
+        with Running(secret_judge=FakeSecretJudge()) as s:
+            # Act
+            reply = post_items(s.url, [{"key": "Credentials", "value": NOTE, "context": PROSE}])
+        # Assert
+        self.assertEqual(reply["cleared"], [True])
+
+    def test_server_without_secret_judge_answers_not_found(self):
+        # Arrange
+        with Running() as s:
+            # Act
+            with self.assertRaises(urllib.error.HTTPError) as err:
+                post_items(s.url, [{"key": "Credentials", "value": NOTE, "context": PROSE}])
+        # Assert
+        self.assertEqual((err.exception.code, json.load(err.exception)), (404, {"error": "no secret judge"}))
+
+    def test_judge_error_never_carries_the_value(self):
+        # Arrange
+        with Running(secret_judge=FakeSecretJudge(fail=True)) as s:
+            # Act
+            with self.assertRaises(urllib.error.HTTPError) as err:
+                post_items(s.url, [{"key": "Credentials", "value": NOTE, "context": PROSE}])
+        # Assert
+        body = err.exception.read().decode()
+        self.assertEqual((err.exception.code, NOTE in body, "RuntimeError" in body), (500, False, True))
+
+    def test_cloud_or_remote_secret_judge_model_is_refused(self):
+        # Arrange
+        refused = ["gemma4:cloud", "http://127.0.0.1:8080/v1"]
+        # Act
+        errors = []
+        for model in refused:
+            err = io.StringIO()
+            with mock.patch.object(sys, "argv", ["server.py", "--secret-judge-model", model]), \
+                    contextlib.redirect_stderr(err), self.assertRaises(SystemExit):
+                server.main()
+            errors.append(err.getvalue())
+        # Assert
+        self.assertTrue(all("only a local .gguf file" in e for e in errors))
+
+    def test_server_needs_classifier_or_secret_judge(self):
+        # Arrange
+        err = io.StringIO()
+        # Act
+        with mock.patch.object(sys, "argv", ["server.py"]), contextlib.redirect_stderr(err), \
+                self.assertRaises(SystemExit):
+            server.main()
+        # Assert
+        self.assertIn("--secret-judge-model", err.getvalue())
+
+
+class SecretJudgeClientTests(unittest.TestCase):
+    def test_cleared_prose_is_sent(self):
+        # Arrange
+        with Running(secret_judge=FakeSecretJudge()) as s:
+            rules = guard_rules(s.url, secret_judge=True)
+            # Act
+            result = guard.on_input(comment(PROSE), rules)
+        # Assert
+        self.assertEqual((denied(result), rules.secret_verdict), (False, "cleared"))
+
+    def test_kept_value_stays_blocked(self):
+        # Arrange
+        fake = FakeSecretJudge(clear=False)
+        with Running(secret_judge=fake) as s:
+            rules = guard_rules(s.url, secret_judge=True)
+            # Act
+            result = guard.on_input(comment(PROSE), rules)
+        # Assert
+        self.assertEqual((denied(result), len(fake.items), rules.secret_verdict), (True, 1, "kept"))
+
+    def test_judge_off_sends_nothing(self):
+        # Arrange
+        fake = FakeSecretJudge()
+        with Running(secret_judge=fake) as s:
+            rules = guard_rules(s.url)
+            # Act
+            result = guard.on_input(comment(PROSE), rules)
+        # Assert
+        self.assertEqual((denied(result), fake.items, rules.secret_verdict), (True, [], None))
+
+    def test_server_without_judge_keeps_the_block(self):
+        # Arrange
+        with Running() as s:
+            rules = guard_rules(s.url, secret_judge=True)
+            # Act
+            result = guard.on_input(comment(PROSE), rules)
+        # Assert
+        self.assertEqual((denied(result), rules.secret_verdict), (True, "unavailable"))
+
+    def test_slow_judge_keeps_the_block(self):
+        # Arrange
+        with Running(secret_judge=FakeSecretJudge(delay=1.0)) as s, \
+                mock.patch.object(guard, "SECRET_JUDGE_TIMEOUT", 0.2):
+            rules = guard_rules(s.url, secret_judge=True)
+            # Act
+            result = guard.on_input(comment(PROSE), rules)
+        # Assert
+        self.assertEqual((denied(result), rules.secret_verdict), (True, "unavailable"))
+
+    def test_reply_without_verdict_keeps_the_block(self):
+        # Arrange: a judge that answers for none of the items it was sent
+        fake = FakeSecretJudge()
+        fake.clear = lambda items: []
+        with Running(secret_judge=fake) as s:
+            rules = guard_rules(s.url, secret_judge=True)
+            # Act
+            result = guard.on_input(comment(PROSE), rules)
+        # Assert
+        self.assertEqual((denied(result), rules.secret_verdict), (True, "kept"))
+
+    def test_server_off_this_machine_is_never_asked(self):
+        # Arrange
+        rules = guard_rules("http://192.0.2.10:8765", secret_judge=True)
+        with mock.patch.object(urllib.request, "urlopen") as urlopen:
+            # Act
+            result = guard.on_input(comment(PROSE), rules)
+        # Assert
+        self.assertEqual((denied(result), urlopen.called, rules.secret_verdict), (True, False, "unavailable"))
+
+    def test_only_password_shaped_match_is_sent_and_token_stays_blocked(self):
+        # Arrange: an AWS key id beside the prose
+        aws = "AK" + "IA" + "ABCDEFGH23456789"
+        fake = FakeSecretJudge()
+        with Running(secret_judge=fake) as s:
+            rules = guard_rules(s.url, secret_judge=True)
+            # Act
+            result = guard.on_input(comment(f"{PROSE} key {aws}"), rules)
+        # Assert
+        sent = json.dumps(fake.items)
+        self.assertEqual(([i["value"] for i in fake.items], aws in sent, denied(result)), ([NOTE], False, True))
+
+    def test_cleared_prose_in_output_is_not_redacted(self):
+        # Arrange
+        event = {"tool_name": "Bash", "tool_input": {"command": "cat notes.md"}, "tool_response": {"stdout": PROSE}}
+        with Running(secret_judge=FakeSecretJudge()) as s:
+            rules = guard_rules(s.url, secret_judge=True)
+            # Act
+            result = guard.on_output(event, rules)
+        # Assert
+        self.assertIsNone(result)
+
+    def test_output_is_redacted_when_judge_is_down(self):
+        # Arrange
+        event = {"tool_name": "Bash", "tool_input": {"command": "cat notes.md"}, "tool_response": {"stdout": PROSE}}
+        rules = guard_rules("http://127.0.0.1:9", secret_judge=True)
+        # Act
+        result = guard.on_output(event, rules)
+        # Assert
+        self.assertEqual((result["hookSpecificOutput"]["updatedToolOutput"]["stdout"], rules.secret_verdict),
+                         (PROSE.replace(NOTE, "[REDACTED:password]"), "unavailable"))
+
+    def test_log_keeps_the_verdict_never_the_value(self):
+        # Arrange
+        with tempfile.TemporaryDirectory() as tmp, Running(secret_judge=FakeSecretJudge()) as s:
+            cfg = {**guard.default_config(), "log_file": os.path.join(tmp, "log.jsonl")}
+            rules, event = guard_rules(s.url, secret_judge=True), comment(PROSE)
+            result = guard.on_input(event, rules)
+            # Act
+            guard.finish(event, rules, cfg, result)
+            with open(cfg["log_file"], encoding="utf-8") as f:
+                line = f.read()
+        # Assert
+        self.assertEqual((json.loads(line)["secret_judge"], NOTE in line), ("cleared", False))
 
 
 if __name__ == "__main__":

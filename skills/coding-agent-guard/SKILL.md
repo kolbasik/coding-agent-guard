@@ -70,6 +70,36 @@ value and reference it instead (`$TOKEN` from the environment, a secret-store
 lookup inside a script). If it is a false positive, tell the user and stop.
 Never split, encode or reword the value to get past the check.
 
+With the secret judge on (below), a `password` block has already been through
+it: the judge kept the value or could not answer. That is not a reason to
+reword it either.
+
+## The secret judge
+
+Optional, off by default (`secret_judge` in the settings). Before a value that a
+secret-name or secret-table rule matched (kind `password` or `url-password`) is
+blocked or redacted, the hook asks a small model in the scoring server whether
+it could be the secret itself, and lets through what the model is sure is a note
+about the secret, such as a `Credentials:` line saying "Two accounts, see wiki".
+Nothing else reaches
+it: exact-format tokens, known and learned values and personal IDs are never
+asked about and never cleared.
+
+- It runs only in the server's own process, from a GGUF file
+  (`--secret-judge-model`, llama-cpp-python); the server refuses a URL or an
+  Ollama name, and the hook asks only a `classifier_url` on this machine. Never
+  point it at a model off the machine: the value is a candidate secret.
+- It fails closed: down, over 2.5 s, unsure, a value over 200 characters or a
+  match past the 12th in a call, and the value is blocked or redacted as before.
+- The findings log says what it did per call: `"secret_judge": "cleared"`,
+  `"kept"` or `"unavailable"`. `unavailable` on every call means the server is
+  down, has no judge (`<classifier_url>/health` shows `secret_judge` as null), or
+  `classifier_url` is not a loopback address.
+- Qwen3.5-4B Q4_K_M at `--secret-judge-below 0.25` was measured on 2026-12-15:
+  no real secret of 328 cleared, 33 of 43 notes cleared, 0.15 s per match.
+  Re-measure with `bench/secrets/secret_judge_bench.py` before changing the
+  model or the threshold; numbers in `bench/secrets/results.md`.
+
 ## "coding-agent-guard: blocked, the text being sent ..."
 
 Text a person will read broke a rule the user set to block. Rewrite the text
