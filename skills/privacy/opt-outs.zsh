@@ -25,3 +25,6 @@ export REDOCLY_TELEMETRY=off
 export REDOCLY_SUPPRESS_UPDATE_NOTICE=true
 export MISE_DISABLE_UPDATE_WARNING=1
 export MISE_USE_VERSIONS_HOST_TRACK=0
+# Yarn reads YARN_* variables as config: 1.x's daily update check on an interactive install, and 2+'s telemetry.
+export YARN_DISABLE_SELF_UPDATE_CHECK=true
+export YARN_ENABLE_TELEMETRY=0

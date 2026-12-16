@@ -115,6 +115,17 @@ Describe 'Test-Privacy engine' {
         $result.ExitCode | Should Be 0
     }
 
+    It 'CorepackYarnShimsAreCoveredByTheirOptOuts' {
+        # Arrange
+        $sweep = Get-Check (New-Home) 'Unknown-tool sweep' (New-FakeTools @{ Inventory = { 'yarn', 'yarnpkg' } })
+
+        # Act
+        $result = Run @($sweep)
+
+        # Assert
+        $result.ExitCode | Should Be 0
+    }
+
     It 'EmptyInventoryIsNotReportedClean' {
         # Arrange
         $sweep = Get-Check (New-Home) 'Unknown-tool sweep'
@@ -338,7 +349,7 @@ Describe 'Test-Privacy parsers' {
         ($map.Keys | ForEach-Object { "$_=$($map[$_])" }) -join '|' | Should BeExactly 'A=1|B=x y|C=z'
     }
 
-    It 'RealOptOutsHas24ExportsAndDoNotTrackIsOne' {
+    It 'RealOptOutsHas26ExportsAndDoNotTrackIsOne' {
         # Arrange
         $lines = Get-Content (Join-Path $PSScriptRoot '../opt-outs.zsh')
 
@@ -346,8 +357,9 @@ Describe 'Test-Privacy parsers' {
         $map = Read-Exports $lines
 
         # Assert
-        $map.Count | Should Be 24
+        $map.Count | Should Be 26
         $map['DO_NOT_TRACK'] | Should BeExactly '1'
+        $map['YARN_DISABLE_SELF_UPDATE_CHECK'] | Should BeExactly 'true'
     }
 
     It 'CodexRootKeyAboveFirstTableIsOk' {
