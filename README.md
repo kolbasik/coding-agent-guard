@@ -266,13 +266,14 @@ are read in that order, and every list extends the built-in one.
 | `classifier_timeout` | Seconds to wait for the server before falling back to patterns; default `5`. Keep it at 40 or less: the output hook is stopped after 60 s, and a stopped hook drops its redactions too |
 | `classifier_token_env` | Environment variable holding the server's bearer token; default `CODING_AGENT_GUARD_TOKEN` |
 | `secret_judge` | `true` asks the scoring server's [secret judge](#optional-a-local-secret-judge) about each value a secret-name or table rule matched before blocking or redacting it, only when `classifier_url` is on this machine; default `false` |
+| `code_evidence` | `true` lets a value a secret-name or table rule matched leave when it is a path or code name that tracked non-test source in two other repos under the project uses where no rule flags it ([code evidence](#optional-code-evidence-and-the-block-checker)); outgoing calls only; default `false` |
 | `injection_checks` | `true` (default) checks outside output and outgoing text for instruction-like text, with the pattern checks and the scoring server; `false` turns both off, so no text goes to the server. Secrets, personal IDs, credential files and command rules are checked as before |
 | `log_file` | JSON Lines file with one line per checked call (relative paths resolve against the project); empty turns logging off |
 | `samples_file` | JSON Lines file keeping the redacted text of outputs flagged as injections, up to 50,000 characters each; empty (default) keeps none |
 | `notify` | `"desktop"` pops a notification for confirmed findings; `"none"` (default) only shows the line in Claude Code |
 | `transcript_scrub` | `true` (default) masks secrets found in the Claude Code transcript; `false` only finds them and logs the kinds and counts |
 
-The four `classifier_*` keys, `secret_judge`, `injection_checks`, `log_file`, `samples_file`, `notify` and `transcript_scrub` replace the default rather than extending it.
+The four `classifier_*` keys, `secret_judge`, `code_evidence`, `injection_checks`, `log_file`, `samples_file`, `notify` and `transcript_scrub` replace the default rather than extending it.
 
 **Notifications and the log.** A *confirmed* finding is a blocked secret or
 personal ID, or an injection a model flagged and the Claude judge did not clear.
@@ -737,6 +738,38 @@ corpus, 44 hand-written, passphrases among them) and 33 of 43 notes about
 secrets. gemma-4-E4B cleared 3 more notes but scored a passphrase as low as 0.094,
 and Qwen3.5-2B and 0.8B could not tell notes from secrets. Another model needs its
 own threshold, measured the same way.
+
+## Optional: code evidence and the block checker
+
+A secret-name rule also blocks a name that sits where a secret would: a note
+whose credentials line names the API route that takes them reads as a password.
+The judge is seldom sure of such a value; other repos' code is.
+
+- **`code_evidence: true`** lets such a value leave when it is a path or code
+  name built only of dictionary words, without digits, and tracked source in two
+  repos under the project, other than the one being sent, uses it on a line no
+  rule flags. Test, spec, fixture and bench files never count, nor does one repo.
+  It runs only on a call about to be blocked, searches the repos up to two
+  folders below the project in parallel, and gives up after 5 s; the log gets
+  `"code_evidence": "cleared"` or `"kept"`. Without a word list
+  (`/usr/share/dict/words`) no value counts as a name, so nothing is cleared.
+- **`skills/coding-agent-guard/scripts/check_block.py --command '<denied command>'`**
+  says, for each value the call would send that a rule blocks, where it is
+  (commit, file), its key name, length and shape, and a verdict: SECRET, FALSE
+  POSITIVE with its evidence, or UNSURE. It never prints a value. It adds the
+  secret judge's prompt and threshold on a local model through llama.cpp's
+  `llama-server`, started on 127.0.0.1 for the run, from
+  `~/.cache/coding-agent-guard/models/Qwen3.5-4B-Q4_K_M.gguf`
+  (`CODING_AGENT_GUARD_JUDGE_MODEL`, `--model`, `--server` or `--no-model`).
+
+Measured on 2026-12-17. On the judge bench's 371 matches, the checker cleared
+none of the 328 real secrets and the same 33 of 43 notes as the judge alone; a
+first version, which let a single repo count and read fixtures, cleared 4 real
+secrets from the bench's own test file. On 40 real blocks of one workspace over
+four weeks (21 rebuildable from git, 52 distinct values), the judge alone proved
+9 values false and no whole block; with code evidence, 10 values and 1 block, the
+other 42 values staying unsure, most of them holding digits. The hook's search
+over 69 repos took about 1 s.
 
 ## Transcript scrub
 

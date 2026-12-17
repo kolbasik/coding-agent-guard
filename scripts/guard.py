@@ -103,6 +103,9 @@ DEFAULTS = {
     # Ask the scoring server's local secret judge (--secret-judge-model) about each password-shaped match before it
     # is blocked or redacted; only a server on this machine is asked.
     "secret_judge": False,
+    # Let a password-shaped match through when it is a path or code name that tracked non-test source in two other
+    # repos under the project uses on a line no rule flags (scripts/evidence.py); only outgoing calls.
+    "code_evidence": False,
     # Check outside output and outgoing text for instruction-like text (patterns and the scoring server); false skips
     # both, and secrets, credential files and command rules are checked as before.
     "injection_checks": True,
@@ -441,6 +444,8 @@ def build_rules(cfg, known):
                                    server_ms=None, agent="claude"),
         secret_judge=bool(cfg["secret_judge"]),
         secret_verdict=None,   # what the secret judge said about this call, for the log: cleared, kept, unavailable
+        code_evidence=bool(cfg["code_evidence"]),
+        evidence_verdict=None,   # what the code evidence did for this call, for the log: cleared, kept
         events=[],   # what the handlers found, for the log and the notification
         call={},     # what every call was: direction, outside or not, the text's fingerprint
         sample_text=None,   # the redacted outside text, kept only for samples_file, never logged
@@ -540,6 +545,31 @@ def judged(candidates, rules):
     kept = {c["value"] for c in candidates if verdicts.get((c["key"], c["value"], c["context"])) is not True}
     cleared = {c["value"] for c in candidates} - kept
     rules.secret_verdict = "cleared" if cleared else "kept"
+    return cleared
+
+
+EVIDENCE_TIMEOUT = 5   # seconds for the code search of every match of a call; about 1 s over 70 repos
+
+
+def evidenced(candidates, rules, command, cwd):
+    """The password-shaped values that are a path or code name tracked source in two other repos under the project
+    uses where no rule flags it: names, not secrets. Empty when code_evidence is off or the search runs late."""
+    if not candidates or not rules.code_evidence:
+        return set()
+    import evidence   # here, not at the top: only a call about to be blocked needs it
+    values = {c["value"] for c in candidates if evidence.shape(c["value"]) in ("path", "name")}
+    if not values:
+        return set()
+    root = os.environ.get("CLAUDE_PROJECT_DIR") or cwd
+    sending = {evidence.toplevel(repo) for verb, repo, _ in git_calls(command, cwd) if verb != "add"}
+
+    def flagged(line, needle):
+        found = []
+        leaks.redact(line, rules.known, rules.patterns, values=found)
+        return any(needle in v or v in needle for v in found)
+
+    cleared = {v for v in values if evidence.used_unflagged(v, root, sending, flagged, EVIDENCE_TIMEOUT)}
+    rules.evidence_verdict = "cleared" if cleared else "kept"
     return cleared
 
 
@@ -929,10 +959,10 @@ def _loop_values(word, command):
     return [word.replace(var.group(0), v) for v in values]
 
 
-def git_texts(command, cwd, warnings):
-    """Lines a git commit or push in this command would send, added lines only. The line's opening variables, a
-    for loop over literal folders, a cd before it and git add commands before a commit in the same folder count."""
-    texts, adds, base = [], [], cwd
+def git_calls(command, cwd):
+    """(verb, repo, words) for each git add, commit or push in this command, in order. The line's opening variables,
+    a for loop over literal folders and a cd before it count."""
+    base = cwd
     command = _with_opening_values(command)
     for segment in command_segments(command):
         cd = CD.match(segment)
@@ -944,22 +974,29 @@ def git_texts(command, cwd, warnings):
             continue
         verb, words = m.group("verb"), _words(m.group("rest"))
         for folder in _loop_values(m.group("dir"), command) if m.group("dir") else [None]:
-            repo = os.path.normpath(to_path(folder, base) if folder else base)
-            if verb == "add":
-                adds.append((repo, words))
-                continue
-            if verb == "commit":
-                # shortcut: an add in another folder of the same repo is not replayed; compare work-tree tops if seen
-                diff = _commit_added(repo, words, [w for r, w in adds if r == repo])
-            else:
-                # A push sends the commits no remote-tracking ref holds. A diff against one branch (@{u}, or
-                # origin/HEAD for a branch with no upstream) took in every commit the remote already had on its other
-                # branches. --cc adds what a merge itself wrote, not what it merged in.
-                diff = _git_added(repo, "log", "-p", "--cc", "--format=", "HEAD", "--not", "--remotes")
-            if diff is None:
-                warnings.append(f"coding-agent-guard: could not diff what this git {verb} sends; its content was not scanned.")
-            else:
-                texts.append(diff)
+            yield verb, os.path.normpath(to_path(folder, base) if folder else base), words
+
+
+def git_texts(command, cwd, warnings):
+    """Lines a git commit or push in this command would send, added lines only; git add commands before a commit in
+    the same folder count."""
+    texts, adds = [], []
+    for verb, repo, words in git_calls(command, cwd):
+        if verb == "add":
+            adds.append((repo, words))
+            continue
+        if verb == "commit":
+            # shortcut: an add in another folder of the same repo is not replayed; compare work-tree tops if seen
+            diff = _commit_added(repo, words, [w for r, w in adds if r == repo])
+        else:
+            # A push sends the commits no remote-tracking ref holds. A diff against one branch (@{u}, or
+            # origin/HEAD for a branch with no upstream) took in every commit the remote already had on its other
+            # branches. --cc adds what a merge itself wrote, not what it merged in.
+            diff = _git_added(repo, "log", "-p", "--cc", "--format=", "HEAD", "--not", "--remotes")
+        if diff is None:
+            warnings.append(f"coding-agent-guard: could not diff what this git {verb} sends; its content was not scanned.")
+        else:
+            texts.append(diff)
     return texts
 
 
@@ -1110,7 +1147,9 @@ def on_input(event, rules):
     blocked, texts, candidates = [], strings(data) + files + diffs, []
     found = [scan(text, rules, candidates if outbound else None) for text in texts]
     cleared = judged(candidates, rules)
-    if cleared:   # once more, letting through what the secret judge cleared
+    if outbound:
+        cleared |= evidenced([c for c in candidates if c["value"] not in cleared], rules, command, cwd)
+    if cleared:   # once more, letting through what the secret judge or the code evidence cleared
         found = [scan(text, rules, cleared=cleared) for text in texts]
     for kinds in found:
         # A local command only leaks a value known to be secret; shape patterns there are too noisy.
@@ -1119,7 +1158,8 @@ def on_input(event, rules):
         rules.events.append({"direction": "out", "blocked": _unique(blocked)})
         return _deny(f"coding-agent-guard: blocked, this call would send {', '.join(_unique(blocked))} off the machine. "
                      "Remove the value; reference it from a secret store or a file outside the repo instead. If it "
-                     "is a false positive, tell the user and stop; do not reword the value to get past the check.")
+                     "is a false positive, tell the user and stop; do not reword the value to get past the check. "
+                     "The coding-agent-guard skill's check_block.py says, value by value, whether it is one.")
 
     if rules.text_tools.match(tool) or (tool in SHELLS and rules.text.search(command)):
         # What a person reads: the posted text and body files, not path arguments, the
@@ -1264,6 +1304,8 @@ def finish(event, rules, cfg, result, hook_ms=None):
         record.update({k: v for k, v in finding.items() if v not in (None, [], "")})
     if rules.secret_verdict:
         record["secret_judge"] = rules.secret_verdict
+    if rules.evidence_verdict:
+        record["code_evidence"] = rules.evidence_verdict
     # Kept under its old name so earlier log lines still count; true for the Codex, agy and chat judges too.
     record["claude_asked"] = bool(c.scores) and any(k in c.scores for k in ("claude", "claude_error", "codex", "codex_error",
                                                                              "agy", "agy_error", "chat", "chat_error"))

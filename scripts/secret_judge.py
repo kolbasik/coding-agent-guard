@@ -22,6 +22,7 @@ PROMPT = (
     "Answer with one word: yes or no.")
 MAX_VALUE = 200   # characters; a longer value is a blob or a key, never a note
 MAX_ITEMS = 12    # per request, about 2 s on the measured model; the rest stay kept
+BELOW = 0.25      # clear only when yes takes less than this; measured on Qwen3.5-4B Q4_K_M
 
 
 def local_model(path):
@@ -34,7 +35,7 @@ def local_model(path):
 
 
 class SecretJudge:
-    def __init__(self, path, below=0.25):
+    def __init__(self, path, below=BELOW):
         self.name = os.path.basename(local_model(path))
         from llama_cpp import Llama   # only a server with a secret judge needs it
         from llama_cpp.llama_chat_format import Jinja2ChatFormatter

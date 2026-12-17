@@ -70,6 +70,16 @@ value and reference it instead (`$TOKEN` from the environment, a secret-store
 lookup inside a script). If it is a false positive, tell the user and stop.
 Never split, encode or reword the value to get past the check.
 
+Before telling the user it may be a false positive, check it: run
+`python3 <this skill>/scripts/check_block.py --command '<the denied command>'`
+from the same folder. It prints, per blocked value and never the value, where it
+is, its key name, length and shape, and SECRET, FALSE POSITIVE with its evidence,
+or UNSURE (treat it as a secret). Give the user those lines; a call that holds
+only false positives is still the user's to send, by hand. Without the model
+file it prints how to fetch it, and `--no-model` skips the model. The hook
+itself clears what code evidence proves when `code_evidence` is on (README,
+"code evidence and the block checker").
+
 With the secret judge on (below), a `password` block has already been through
 it: the judge kept the value or could not answer. That is not a reason to
 reword it either.
