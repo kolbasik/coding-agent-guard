@@ -69,8 +69,9 @@ NOT_SECRET_NAME = re.compile(
     # the last word of the name, after a separator or a camelCase hump: SECRET_ID, apiKeyOrgId, tokenLifetime
     rf"|(?:[_.-]|(?<=[a-z0-9])(?=[A-Z]))(?i:{_REFERENCE})$")
 # Under a secret's name, a file path or a plain URL is where the secret is, not the secret; and a code expression
-# (a call, a generic type, an indexer: Settings.Get(...), CancellationToken<T>, config[...]) is not a value.
-NOT_SECRET_VALUE = re.compile(r"^(?:/|~/|\.{1,2}/|[A-Za-z]:\\|https?://[^@\s]*$|[A-Za-z_][A-Za-z_.]*[(<\[])")
+# (a call, a generic type, an indexer: Settings.Get(...), CancellationToken<T>, config[...]), or one opening a
+# parenthesis the value never closes ((ConvertTo-SecureString $x ...), cut at the first space), is not a value.
+NOT_SECRET_VALUE = re.compile(r"^(?:/|~/|\.{1,2}/|[A-Za-z]:\\|https?://[^@\s]*$|[A-Za-z_][A-Za-z_.]*[(<\[]|\([^)]*$)")
 # A quoted value of several words with an English function word among them is prose about a secret ("Same as before",
 # "not used"), not the secret; a passphrase of content words (correct horse battery staple) is still one, and so is a
 # value holding = (a connection string). shortcut: a passphrase that happens to hold one of these words gets through;

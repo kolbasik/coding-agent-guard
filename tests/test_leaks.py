@@ -337,6 +337,16 @@ class SecretNameTests(unittest.TestCase):
         # Assert
         self.assertEqual(kinds, [])
 
+    def test_parenthesised_subexpression_value_is_kept(self):
+        # Arrange: a secret-named variable assigned a parenthesised call, not a literal. The value the pattern captures,
+        # cut at the first space, is "(ConvertTo-SecureString" — an open parenthesis the value never closes, so code.
+        # Split so this file holds no assignment.
+        text = "Token " + "= (ConvertTo-SecureString $j.xoxc -AsPlainText -Force)"
+        # Act
+        _, kinds = leaks.redact(text, [])
+        # Assert
+        self.assertEqual(kinds, [])
+
     def test_short_value_in_markdown_code_span_is_kept(self):
         # Arrange: a note quoting a CI result key; the span's closing backtick and the colon after it are no value.
         # Split so this file holds no assignment.
