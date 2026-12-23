@@ -27,11 +27,14 @@ It never checks your own prompts.
   bearer and basic-auth headers, passwords in URLs, connection strings.
   Placeholders such as `${DB_PASSWORD}` or `<password>` are left alone.
 - **Secret names:** the value of any key whose name holds password, pass, pwd,
-  passphrase, secret, token, api key, access key, private key, credential or
-  connection string anywhere in it (`DB_PASSWORD`, `clientSecret`,
-  `X-Amz-Security-Token`): `NAME=value`, `name: value`, JSON, a quoted value
+  passphrase, secret, token, credential, connection string, or an api, access,
+  private, shared, encryption, decryption, validation, signing, security, master
+  or partner key anywhere in it (`DB_PASSWORD`, `clientSecret`,
+  `X-Amz-Security-Token`, `OrdersSharedKey`): `NAME=value`, `name: value`, JSON, a quoted value
   with spaces, a `NAME  VALUE` table row as PowerShell prints
-  `Get-ChildItem env:`, an XML `key`/`name` and `value` pair or element, and a
+  `Get-ChildItem env:`, an XML `key`/`name` and `value` pair or element, an XML
+  element whose `id`, `key` or `name` is the name and whose text, holding a digit,
+  is the value (`<appSetting id="ApiKey">…</appSetting>`), and a
   `--password value` flag. A name that only refers to a secret (`SECRET_ID`,
   `TOKEN_FILE`, `NextToken`, `input_tokens`, `PublicKeyToken`), and a path, a
   plain URL, a code expression or quoted prose (several words, one of them a

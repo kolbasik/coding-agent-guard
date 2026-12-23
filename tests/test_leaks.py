@@ -286,6 +286,59 @@ class SecretNameTests(unittest.TestCase):
         # Assert
         self.assertEqual(cleaned, "<SmtpPassword>[REDACTED:password]</SmtpPassword>")
 
+    def test_setting_element_named_by_attribute_is_redacted(self):
+        # Arrange
+        lines = [f'<appSetting id="OrdersAPISharedKey">{PW}</appSetting>',
+                 f'<appSetting id="FormsSecretkey" group="x">{PW}</appSetting>',
+                 f"<item key='ReadAPIKey'>{PW}</item>",
+                 f'<setting name="SmtpPassword" serializeAs="String"><value>{PW}</value></setting>',
+                 f'<setting name="SmtpPassword" serializeAs="String">\n  <value>{PW}</value>\n</setting>',
+                 f'<appSetting id=\\"ApiKey\\">{PW}</appSetting>\\r\\n']
+        # Act
+        cleaned = [leaks.redact(line, [])[0] for line in lines]
+        # Assert
+        for line in cleaned:
+            self.assertNotIn(PW, line)
+            self.assertIn("[REDACTED:password]", line)
+
+    def test_setting_element_cut_before_its_end_is_redacted(self):
+        # Arrange
+        text = f'Web/App.xml:111:  <appSetting id="ApiKey">{PW}\nWeb/App.xml:112:  <appSetting id="Size">250'
+        # Act
+        cleaned, _ = leaks.redact(text, [])
+        # Assert
+        self.assertEqual(cleaned, text.replace(PW, "[REDACTED:password]"))
+
+    def test_element_text_that_is_no_secret_is_kept(self):
+        # Arrange
+        lines = ['<label id="password">Password:</label>',
+                 '<data name="ForgotPassword" xml:space="preserve"><value>L\u00f6senord?</value></data>',
+                 '<appSetting id="ApiKeyUrl">https://api2.example.com/v1</appSetting>',
+                 '<appSetting id="ApiKeyPath">C:\\keys\\api2.txt</appSetting>',
+                 '<appSetting id="OrderReport2018">OrderReport2018Template</appSetting>',
+                 '<p id="token-help">Use 2 tokens at most</p>']
+        # Act
+        cleaned = [leaks.redact(line, [])[0] for line in lines]
+        # Assert
+        self.assertEqual(cleaned, lines)
+
+    def test_names_ending_in_kinds_of_secret_key_are_redacted(self):
+        # Arrange
+        names = ["OrdersSharedKey", "shared_key", "validationKey", "decryptionKey", "ENCRYPTION_KEY", "signingKey",
+                 "SecurityKey", "master-key", "partnerKey"]
+        # Act
+        cleaned = [leaks.redact(f'{name}="{PW}"', [])[0] for name in names]
+        # Assert
+        self.assertEqual(cleaned, [f'{name}="[REDACTED:password]"' for name in names])
+
+    def test_names_of_other_keys_are_kept(self):
+        # Arrange
+        text = f'primaryKey="{PW}" partitionKey="{PW}" publicKey="{PW}" SigningKeyId="{PW}"'
+        # Act
+        cleaned, _ = leaks.redact(text, [])
+        # Assert
+        self.assertEqual(cleaned, text)
+
     def test_cli_flag_value_is_redacted(self):
         # Arrange
         text = f"tool login --password {PW} --user x"

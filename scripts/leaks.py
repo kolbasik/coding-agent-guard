@@ -10,8 +10,10 @@ import json
 import re
 import urllib.parse
 
-# Words that mark a key as holding a secret wherever they sit in its name: DB_PASSWORD, clientSecret, X-Api-Key.
+# Words that mark a key as holding a secret wherever they sit in its name: DB_PASSWORD, clientSecret, X-Api-Key,
+# OrdersSharedKey, and an ASP.NET machineKey's validationKey and decryptionKey.
 SECRET_WORDS = (r"passw(?:or)?d|pwd|passphrase|(?<![a-z])pass(?![a-z])|secret|token|api[_-]?key|access[_-]?key|private[_-]?key"
+                r"|(?:shared|(?:en|de)cryption|validation|signing|security|master|partner)[_-]?key"
                 r"|credentials?|conn(?:ection)?[_-]?str(?:ing)?")
 _NAME = rf"[\w.-]*?(?:{SECRET_WORDS})[\w.-]*"
 # A JSON-escaped line break or tab ends a value where a real one does: \n and \r in quotes, also \t outside.
@@ -42,6 +44,12 @@ SECRET_PATTERNS = [
     ("password", rf"(?i)\b(?:key|name)\s*=\s*\"(?P<n>[^\"]*?(?:{SECRET_WORDS})[^\"]*)\"\s+value\s*=\s*\"(?P<v>[^\"]{{6,}})\""),
     # <DbPassword>…</DbPassword>
     ("password", rf"(?i)<(?P<n>[\w:.-]*?(?:{SECRET_WORDS})[\w:.-]*)>(?P<v>[^<\s]{{6,}})</(?P=n)>"),
+    # <appSetting id="ApiKey">…</appSetting>, <setting name="ApiKey" …><value>…</value>: the element's text is the value.
+    # No closing tag is asked for, as cut and head shorten lines. It must hold a digit: page and .resx texts, such as
+    # <label id="password">Password:</label>, have the same shape. shortcut: a password without a digit gets through.
+    ("password", rf"(?i)<[\w:.-]+\s[^<>]{{0,300}}?\b(?:id|key|name)\s*=\s*\\?[\"']"
+                 rf"(?P<n>[^\"'<>\\]{{0,100}}?(?:{SECRET_WORDS})[^\"'<>\\]{{0,100}})\\?[\"'][^<>]{{0,300}}>"
+                 r"\s*(?:<value>\s*)?(?P<v>(?=[^<\s]*\d)[^<\s]{6,})(?=[ \t]*(?:<|\\?\r|\\?\n|\\[rn]|$))"),
     # quoted, spaces allowed: DB_PASSWORD="…", "clientSecret": "…", $env:API_TOKEN = '…'. Name and value share a line:
     # an empty api_key= at a line's end has nothing to redact, not the next line, JSON-escaped (\n) or not.
     ("password", rf"(?i)(?<![\w.-])(?P<n>{_NAME})[\"']?[ \t]*[=:][ \t]*(?P<q>[\"'])"
