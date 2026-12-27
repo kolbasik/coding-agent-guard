@@ -417,6 +417,26 @@ class SecretNameTests(unittest.TestCase):
         # Assert
         self.assertEqual((cleaned, kinds), ("set `DB_PASSWORD=[REDACTED:password] first", ["password"]))
 
+    def test_relative_file_path_in_code_span_is_kept(self):
+        # Arrange: prose that names the note telling how to get a token; a folder name learned as a secret would be
+        # redacted for the rest of the session. Split so this file holds no assignment.
+        text = "\n".join("needs a client token" + ": " + path for path in [
+            "`team-vault\\howto\\Get-Client-1-Login.md`.", "`team-vault/howto/Get-Client-1-Login.md`",
+            "`team-vault\\\\howto\\\\Get-Client-1-Login.md`"])
+        values = []
+        # Act
+        cleaned, _ = leaks.redact(text, [], values=values)
+        # Assert
+        self.assertEqual((cleaned, values), (text, []))
+
+    def test_value_in_code_span_beside_file_path_is_redacted(self):
+        # Arrange: slashes without a file name, and a password before a path.
+        text = "\n".join("token" + ": " + value for value in ["`aB3x/Zq81/Lm42`", f"`{PW}` in `docs/howto/Login.md`"])
+        # Act
+        cleaned, kinds = leaks.redact(text, [])
+        # Assert
+        self.assertEqual((kinds, "Zq81" in cleaned, PW in cleaned), (["password", "password"], False, False))
+
     def test_transcript_scrub_finds_what_redact_finds(self):
         # Arrange
         text = f"SECRET_ID=prod/db-1 APP_REPORTSERVER_PASSWORD={PW}"

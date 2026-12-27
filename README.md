@@ -37,7 +37,7 @@ It never checks your own prompts.
   is the value (`<appSetting id="ApiKey">…</appSetting>`), and a
   `--password value` flag. A name that only refers to a secret (`SECRET_ID`,
   `TOKEN_FILE`, `NextToken`, `input_tokens`, `PublicKeyToken`), and a path, a
-  plain URL, a code expression or quoted prose (several words, one of them a
+  plain URL, a relative file path in backticks, a code expression or quoted prose (several words, one of them a
   word such as as, the, to or not, and no `=`) under a secret's name, are left
   alone. A value ends at its line's end, real or JSON-escaped (`\n`): an empty
   `api_key=` redacts nothing on the next line. With the optional

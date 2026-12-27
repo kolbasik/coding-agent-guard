@@ -80,6 +80,11 @@ NOT_SECRET_NAME = re.compile(
 # (a call, a generic type, an indexer: Settings.Get(...), CancellationToken<T>, config[...]), or one opening a
 # parenthesis the value never closes ((ConvertTo-SecureString $x ...), cut at the first space), is not a value.
 NOT_SECRET_VALUE = re.compile(r"^(?:/|~/|\.{1,2}/|[A-Za-z]:\\|https?://[^@\s]*$|[A-Za-z_][A-Za-z_.]*[(<\[]|\([^)]*$)")
+# A relative file path in a Markdown code span ("the API token: `docs/howto/Get-It.md`") is where the secret is told,
+# not the secret. The pattern's value stops at a backslash, so the span is read from the text itself: folders and a
+# known file extension, nothing else inside the backticks.
+FILE_SPAN = re.compile(r"`[\w.-]+(?:[\\/]{1,2}[\w.-]+)+\.(?:md|txt|json|ya?ml|xml|config|cs|csproj|sln|py|tsx?|jsx?|mjs|ps1"
+                       r"|psm1|z?sh|sql|html|log)`")
 # A quoted value of several words with an English function word among them is prose about a secret ("Same as before",
 # "not used"), not the secret; a passphrase of content words (correct horse battery staple) is still one, and so is a
 # value holding = (a connection string). shortcut: a passphrase that happens to hold one of these words gets through;
@@ -108,7 +113,8 @@ def kept(m, kind):
     if PLACEHOLDER.search(value) or _prose(value):
         return True
     name = m.groupdict().get("n")
-    return bool(name) and bool(NOT_SECRET_NAME.search(name) or NOT_SECRET_VALUE.search(value))
+    return bool(name) and bool(NOT_SECRET_NAME.search(name) or NOT_SECRET_VALUE.search(value)
+                               or FILE_SPAN.match(m.string, m.start("v")))
 
 
 # A pipe table, as Markdown or a Confluence wiki page prints it. A page an API returns as one JSON string breaks its
