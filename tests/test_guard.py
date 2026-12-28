@@ -1409,10 +1409,69 @@ class LocalRmTests(unittest.TestCase):
     def test_local_rm_still_asks_when_the_line_can_change_its_targets(self):
         # Arrange
         p, o = self.proj, self.outside
-        commands = [f"rm -rf {p}/$W", f"W={p}/b; rm -rf $W", f"rm -rf {p}/a $(cat list)", f"rm -rf {p}/a `cat list`",
+        commands = [f"rm -rf {p}/$W", f"W={p}/b; rm -rf '$W'", f"W={p}/b; W=$(pwd); rm -rf $W", f"rm -rf {p}/a $(cat list)",
+                    f"rm -rf {p}/a `cat list`", f"rm -rf {p}/a \\\n $(cat list)", f"rm -rf '{p}/a;b' $(cat list)",
+                    f"W={o}; rm -rf $W/x", "D=$(pwd); rm -rf dist", f"for f in a b; do rm -rf {p}/$f; done",
                     f"rm -rf {p}/*.log", f"rm -rf {p}/{{a,b}}", "rm -rf ~/x", f"cd {o} && rm -rf x", f"cd {o}; rm -rf x",
                     f"ls | xargs rm -rf {p}/a", f"sudo rm -rf {p}/a", f"bash -c 'rm -rf {p}/a'", "rm -rf",
                     f"rm -rf {o}/x", f"rm -rf {p}/a {o}/b", f"rm -rf {p}/a; rm -rf {o}/b"]
+        # Act
+        asked = self.asked(commands)
+        # Assert
+        self.assertEqual(asked, commands)
+
+    def test_local_rm_runs_beside_variables_and_cd_that_leave_its_targets_alone(self):
+        # Arrange
+        p, r, o = self.proj, self.repo, self.outside
+        commands = [f"W={p}/b; rm -rf $W", f"W={r}; rm -rf $W/bin ${{W}}/obj", f"rm -rf {r}/out; W={r}; git -C $W status",
+                    f"rm -rf {p}/a; echo $(date) `date`", f"cd {o} && rm -rf {p}/a", f"for f in a b; do echo $f; done; rm -r {p}/a"]
+        # Act
+        asked = self.asked(commands)
+        # Assert
+        self.assertEqual(asked, [])
+
+    def git(self, folder, *args):
+        subprocess.run(["git", "-C", folder, "-c", "user.name=t", "-c", "user.email=t@example.com", *args], check=True,
+                       capture_output=True)
+
+    def clone(self, name):
+        """A clone of a one-commit repo, every commit on its remote."""
+        origin, clone = f"{self.outside}/origin", f"{self.outside}/{name}"
+        if not os.path.isdir(origin):
+            subprocess.run(["git", "init", "-q", origin], check=True)
+            with open(f"{origin}/.gitignore", "w") as f:
+                f.write("*.env\n")
+            self.git(origin, "add", ".")
+            self.git(origin, "commit", "-qm", "one")
+        subprocess.run(["git", "clone", "-q", origin, clone], check=True)
+        return clone
+
+    def test_whole_work_tree_with_nothing_to_lose_runs(self):
+        # Arrange
+        clone, main = self.clone("clean"), self.clone("main")
+        self.git(main, "worktree", "add", "-q", "-b", "side", f"{self.outside}/linked")
+        self.git(f"{self.outside}/linked", "commit", "-q", "--allow-empty", "-m", "on a branch of main")
+        # Act
+        asked = self.asked([f"rm -rf {clone}", f"rm -rf {self.outside}/linked"])
+        # Assert
+        self.assertEqual(asked, [])
+
+    def test_whole_work_tree_that_would_lose_something_asks(self):
+        # Arrange
+        names = ["untracked", "ignored", "edited", "unpushed", "tagged", "stashed", "has-linked", "has-loose"]
+        clones = {name: self.clone(name) for name in names}
+        for name, file in (("untracked", "new"), ("ignored", "local.env"), ("edited", ".gitignore"), ("stashed", ".gitignore")):
+            with open(f"{clones[name]}/{file}", "w") as f:
+                f.write("x\n")
+        self.git(clones["stashed"], "stash")
+        self.git(clones["unpushed"], "commit", "-q", "--allow-empty", "-m", "two")
+        self.git(clones["tagged"], "commit", "-q", "--allow-empty", "-m", "two")
+        self.git(clones["tagged"], "tag", "kept")
+        self.git(clones["tagged"], "reset", "-q", "--hard", "HEAD~1")
+        self.git(clones["has-linked"], "worktree", "add", "-q", "--detach", f"{self.outside}/pushed")
+        self.git(clones["has-loose"], "worktree", "add", "-q", "--detach", f"{self.outside}/loose")
+        self.git(f"{self.outside}/loose", "commit", "-q", "--allow-empty", "-m", "on no branch")
+        commands = [f"rm -rf {c}" for c in (*clones.values(), f"{self.outside}/loose", f"{self.outside}/origin")]
         # Act
         asked = self.asked(commands)
         # Assert
@@ -1449,12 +1508,13 @@ class StarterRmRuleTests(unittest.TestCase):
     def asked(self, commands):
         with tempfile.TemporaryDirectory() as cwd, mock.patch.dict(os.environ, {"CLAUDE_PROJECT_DIR": cwd}):
             return [c for c in commands if decision(guard.on_input(
-                bash_call(c, cwd), rules(ask_commands=[readme_ask_rule("rm-rf")]))) == "ask"]
+                bash_call(c, cwd), rules(ask_commands=[readme_ask_rule("rm-rf"), readme_ask_rule("clean")]))) == "ask"]
 
     def test_rm_rf_rule_asks_when_any_target_is_outside_temp_folders(self):
         # Arrange
         commands = ["rm -rf /tmp/x /etc", "rm -rf /private/tmp/a /tmp/b /usr/local", 'rm -rf "$TMPDIR/a" /etc',
-                    "rm -rf /etc /tmp/x", "rm -rf /tmp/x 2>/dev/null /etc"]
+                    "rm -rf /etc /tmp/x", "rm -rf /tmp/x 2>/dev/null /etc", "rm -rf /tmp/../etc",
+                    "rm -rf /var/folders/ab/c1/T/x /etc", "rm -rf /var/folders/ab/c1/C/x", "rm -rf /var/folders/ab/c1/T/../../x"]
         # Act
         asked = self.asked(commands)
         # Assert
@@ -1463,11 +1523,20 @@ class StarterRmRuleTests(unittest.TestCase):
     def test_rm_rf_rule_lets_temp_targets_and_redirections_run(self):
         # Arrange
         commands = ["rm -rf /tmp/x /private/tmp/y", 'rm -rf "$TMPDIR/a" /tmp/b', "rm -rf /tmp/x 2>/dev/null",
-                    "rm -rf /tmp/x &>/dev/null"]
+                    "rm -rf /tmp/x &>/dev/null", "rm -rf /var/folders/ab/c1/T/x /private/var/folders/ab/c1/T/y"]
         # Act
         asked = self.asked(commands)
         # Assert
         self.assertEqual(asked, [])
+
+    def test_clean_rule_asks_only_outside_temp_folders(self):
+        # Arrange
+        outside = ["git clean -fd", "git -C /repo clean -fdq", "git -C /tmp/../repo clean -f"]
+        temp = ["git -C /private/tmp/s/repo clean -fdq x", "S=/tmp/s; git -C $S/repo clean -f", "git clean -n"]
+        # Act
+        asked = self.asked(outside + temp)
+        # Assert
+        self.assertEqual(asked, outside)
 
 
 class CommandMatchingTests(unittest.TestCase):

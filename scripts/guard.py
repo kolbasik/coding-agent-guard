@@ -336,39 +336,67 @@ _CHDIR = re.compile(r"^(?:cd|pushd|popd|chdir|Set-Location|Push-Location|Pop-Loc
 _NOT_LITERAL = re.compile(r"""[$`*?\[\]{}~\\<>!#'"]""")   # expands, redirects, comments or quotes inside a word
 
 
+def _git_out(folder, *args):
+    """What a git command prints in folder, or None when it fails or takes over 5 s."""
+    try:
+        r = subprocess.run(["git", "-C", folder, *args], capture_output=True, encoding="utf-8", errors="replace",
+                           timeout=5)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return r.stdout.strip() if r.returncode == 0 else None
+
+
 def _git_top(path):
     """The top folder of the git work tree path sits in, or None outside one."""
     folder = path
     while not os.path.isdir(folder):
         folder = os.path.dirname(folder)
-    try:
-        r = subprocess.run(["git", "-C", folder, "rev-parse", "--show-toplevel"], capture_output=True,
-                           encoding="utf-8", errors="replace", timeout=5)
-    except (OSError, subprocess.TimeoutExpired):
-        return None
-    return os.path.realpath(r.stdout.strip()) if r.returncode == 0 and r.stdout.strip() else None
+    top = _git_out(folder, "rev-parse", "--show-toplevel")
+    return os.path.realpath(top) if top else None
+
+
+def _nothing_to_lose(top):
+    """True for a git work tree whose files are all committed, ignored ones included, and whose commits outlive it:
+    on a branch or tag of the main repo for a linked work tree, and on a remote, stashes included, for a clone that
+    has no linked work trees."""
+    if _git_out(top, "status", "--porcelain", "--ignored", "--untracked-files=all") != "":
+        return False
+    if os.path.isfile(os.path.join(top, ".git")):
+        return _git_out(top, "rev-list", "-n1", "HEAD", "--not", "--branches", "--tags", "--remotes") == ""
+    trees = _git_out(top, "worktree", "list", "--porcelain") or ""
+    return (len(re.findall(r"^worktree ", trees, re.M)) == 1
+            and _git_out(top, "rev-list", "-n1", "HEAD", "--all", "--not", "--remotes") == "")
 
 
 def _deletable(target, cwd, folders):
     """True for a path inside one of folders or a git work tree, once .. and symlinks are resolved, that is not
-    such a folder or work tree's top, nor holds one, nor is or sits in a .git folder."""
+    such a folder, nor holds one or a repo, nor is or sits in a .git folder. A work tree's top counts only with
+    _nothing_to_lose."""
     path = os.path.realpath(os.path.join(cwd, target))
     if ".git" in path.split(os.sep) or any(f == path or f.startswith(path.rstrip(os.sep) + os.sep) for f in folders):
         return False
     top = _git_top(path)
     # shortcut: repos are looked for two folders down, enough for a folder of clones or worktrees; deeper ones are missed
-    if top == path or (os.path.isdir(path) and any(glob.glob(os.path.join(glob.escape(path), *["*"] * depth, ".git"))
-                                                   for depth in (1, 2))):
+    if os.path.isdir(path) and any(glob.glob(os.path.join(glob.escape(path), *["*"] * depth, ".git"))
+                                   for depth in (1, 2)):
         return False
+    if top == path:
+        return _nothing_to_lose(path)
     return any(path.startswith(f + os.sep) for f in folders) or bool(top) and path.startswith(top + os.sep)
 
 
 def _deletes_only_inside(command, cwd, folders):
-    """True when every rm the line runs is a plain `rm` whose targets are all literal _deletable paths, and nothing
-    in the line can change what those paths name: no $, backtick, brace or process substitution, no cd."""
-    if re.search(r"[$`{}]|[<>]\(", command) or any(_CHDIR.match(s) for s in command_segments(command)):
+    """True when every rm the line runs is a plain `rm` whose targets are all literal _deletable paths, read with the
+    values its opening variables have. An rm with any other $, backtick, brace or process substitution does not
+    count, nor does a relative path in a line with one of those or a cd, which can move where it points."""
+    if any("$" in s and "'" in s for s in _split(_strip_heredocs(command)) if s.split()[0] == "rm"):
+        return False   # '$W' names a file called $W, not the variable's value
+    command = _strip_heredocs(_with_opening_values(command))
+    expands = r"(?:[$`{}]|[<>]\()"
+    if re.search(r"\brm\b[^;&|\n]*" + expands, command):   # _split cuts at these, so its rm would look complete
         return False
-    direct = [s for s in _split(_strip_heredocs(command)) if s.split()[0] == "rm"]
+    moves = bool(re.search(expands, command)) or any(_CHDIR.match(s) for s in command_segments(command))
+    direct = [s for s in _split(command) if s.split()[0] == "rm"]
     if len(direct) != sum(s.split()[0] == "rm" for s in command_segments(command)):   # rm under xargs, sudo, bash -c
         return False
     for segment in direct:
@@ -379,7 +407,8 @@ def _deletes_only_inside(command, cwd, folders):
         end = words.index("--") if "--" in words else len(words)
         targets = [w[1:-1] if len(w) > 1 and w[0] == w[-1] and w[0] in "'\"" else w
                    for w in [w for w in words[:end] if not w.startswith("-")] + words[end + 1:]]
-        if not targets or any(_NOT_LITERAL.search(t) or not _deletable(t, cwd, folders) for t in targets):
+        if not targets or any(_NOT_LITERAL.search(t) or re.search(r"[;&|]", t) or (moves and not os.path.isabs(t))
+                              or not _deletable(t, cwd, folders) for t in targets):
             return False
     return True
 
@@ -389,8 +418,8 @@ class _CommandLine:
     so `rtk git push -f`, `bash -c 'git push -f'` and `AWS_PROFILE=prod aws ...` are all seen. With whole_line, the
     pattern is searched in the whole line instead, heredoc bodies left out, so `cd x && y` and `$( )` stay in view.
     Either way, a variable the line sets to a literal value in its opening assignments is read as that value.
-    With allow_local_rm, the rm commands it matches do not count when the line, as written, deletes only inside
-    the session's folders or git work trees (_deletes_only_inside)."""
+    With allow_local_rm, the rm commands it matches do not count when the line deletes only inside the session's
+    folders or git work trees, or work trees with nothing to lose (_deletes_only_inside)."""
 
     def __init__(self, pattern, whole_line=False, allow_local_rm=False):
         self.rx = re.compile(pattern)
