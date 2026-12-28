@@ -1192,6 +1192,13 @@ DYNAMIC_PATH = {"name": "dynamic-path", "whole_line": True, "block": True,
                 "pattern": r"(?:^|[;&|({\n]\s*)(?:(?:sudo|rtk|command|do|then|else)\s+)*(?:rm|mv|cp)\s[^;&|\n]*[$`]"}
 
 
+def readme_rule(name):
+    """An example rule as the README prints it, so the text and the tests cannot drift apart."""
+    with open(os.path.join(os.path.dirname(__file__), "..", "README.md"), encoding="utf-8") as f:
+        blocks = re.findall(r"```json\n(\{ \"name\".*?)```", f.read(), re.S)
+    return next(r for r in map(json.loads, blocks) if r["name"] == name)
+
+
 class AskTests(unittest.TestCase):
     def test_matching_command_asks_the_user_with_the_reason(self):
         # Arrange
@@ -1332,6 +1339,25 @@ class AskTests(unittest.TestCase):
         result = guard.on_input(event, rules(ask_commands=[AWS_PROD]))
         # Assert
         self.assertEqual(decision(result), "ask")
+
+    def test_readme_cd_rule_blocks_changes_a_failed_cd_would_misplace(self):
+        # Arrange
+        commands = ["cd /repo; rm -rf build", "cd /repo\ngit reset --hard", "cd /repo; ls; git commit -m x",
+                    "cd /repo 2>/dev/null; mv a b", "cd /repo; for f in a b; do cp $f /x; done"]
+        # Act
+        missed = [c for c in commands if decision(guard.on_input(bash_call(c), rules(ask_commands=[readme_rule("cd-compound")]))) != "deny"]
+        # Assert
+        self.assertEqual(missed, [])
+
+    def test_readme_cd_rule_lets_other_cd_lines_run(self):
+        # Arrange
+        commands = ["cd /repo && ls", "cd /repo; git status --short | head", "cd /repo && git commit -m x",
+                    "cd /repo && rm -rf build", "cd /repo; python3 -m unittest", "rm -rf build; cd /repo; ls",
+                    "cat > /tmp/x.zsh <<'EOF'\ncd /repo; rm -rf build\nEOF"]
+        # Act
+        blocked = [c for c in commands if decision(guard.on_input(bash_call(c), rules(ask_commands=[readme_rule("cd-compound")]))) == "deny"]
+        # Assert
+        self.assertEqual(blocked, [])
 
     def test_whole_line_rule_ignores_calls_without_a_command(self):
         # Arrange

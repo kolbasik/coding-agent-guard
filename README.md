@@ -384,14 +384,18 @@ the rule's message. None ship by default; some to start from:
   not tried.
 - Codex and Antigravity: see their sections above.
 
-A rule that blocks a `cd` chained with another command, matched on the whole
-line:
+A rule that blocks a `cd` only where it can do harm. After `cd <dir>;` the rest of the line runs even when the `cd`
+fails, so an `rm`, `mv`, `cp` or a git command that changes a repo then runs in the wrong folder. `cd <dir> && ...`
+stops there, and reading after either is harmless, so both pass:
 
 ```json
 { "name": "cd-compound", "whole_line": true, "block": true,
-  "pattern": "(?:^|[;&|({\\n]\\s*)cd\\s+[^;&|\\n]*?(?:&&|;)",
-  "message": "chains cd with another command: give absolute paths or use the tool's own directory option, such as git -C" }
+  "pattern": "(?:^|[;&|({\\n]\\s*)(?:(?:sudo|rtk|command|do|then|else)\\s+)*cd\\s(?:[^;&|\\n]|>&)*(?=[;\\n])[\\s\\S]*?(?:^|[;&|({\\n]\\s*)(?:(?:sudo|rtk|command|do|then|else)\\s+)*(?:rm|mv|cp|git\\s+(?:add|commit|push|reset|clean|checkout|switch|restore|stash|merge|rebase|cherry-pick|revert|am|apply))\\s",
+  "message": "deletes, moves or copies files or changes a repo after `cd <dir>;`, and runs in the wrong folder when the cd fails: join them with &&, or give absolute paths or git -C" }
 ```
+
+Blocking every `cd` chained with a command stopped 2,264 of 158,076 commands in 30 days of one user's sessions; this
+rule stops 5 (2026-12-28).
 
 ## Optional: a model-based check
 
