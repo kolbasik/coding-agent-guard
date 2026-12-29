@@ -63,9 +63,10 @@ SECRET_PATTERNS = [
                  r"|secret-key)[ \t]+(?P<q>[\"']?)(?P<v>[^\s'\"]{6,})(?P=q)"),
 ]
 GENERIC = ("password", "url-password")
-# ${VAR}, $VAR, %VAR%, <placeholder>, *** masks, a bare identifier/call with no digit in it,
+# ${VAR}, $VAR, %VAR%, <placeholder>, *** masks, a bare identifier/call with no digit in it, also when a closing
+# parenthesis follows it (a named argument holding a variable, a Java for loop over a collection named after the key),
 # or a JS template literal built at run time (`...${expr}...`).
-PLACEHOLDER = re.compile(r"^(?:[$%<*{]|\[REDACTED)|^[A-Za-z_.-]+(?:\(\))?$|^`[^`]*\$\{")
+PLACEHOLDER = re.compile(r"^(?:[$%<*{]|\[REDACTED)|^[A-Za-z_.-]+(?:\(\))?\)*$|^`[^`]*\$\{")
 # Names that refer to a secret without holding it: an id, a path, a count, a page marker, a policy, token usage;
 # and the shell's working-directory variables.
 _REFERENCE = (r"ids?|names?|arn|refs?|path|file|dir|type|url|uri|endpoint|count|length|limit|size|expir\w*|ttl|age"

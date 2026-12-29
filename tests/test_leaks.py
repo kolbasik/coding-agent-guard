@@ -78,6 +78,22 @@ class RedactTests(unittest.TestCase):
         # Assert
         self.assertEqual(kinds, [])
 
+    def test_identifier_closing_parenthesis_is_not_password(self):
+        # Arrange: a Java for loop's header and a named argument; split so this file holds no such line
+        text = "for (String tok" + "en : tokens) {\ncall(tok" + "en: accessToken)"
+        # Act
+        _, kinds = leaks.redact(text, [])
+        # Assert
+        self.assertEqual(kinds, [])
+
+    def test_value_with_digit_closing_parenthesis_is_password(self):
+        # Arrange: the same for loop over a value no identifier has; split so this file holds no such line
+        text = "for (String tok" + "en : Xq7pLm2w) {"
+        # Act
+        _, kinds = leaks.redact(text, [])
+        # Assert
+        self.assertEqual(kinds, ["password"])
+
     def test_interpolated_template_literal_is_not_password(self):
         # Arrange
         text = "const pass" + 'word = `E2E-${randomBytes(24).toString("base64url")}!`;'
